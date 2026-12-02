@@ -10,6 +10,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
@@ -23,6 +24,9 @@ public partial class MainWindow : Window
     private readonly string _dataRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BigoDAOIdleHub");
     private string ConfigPath => Path.Combine(_dataRoot, "sessions-v03.json");
     private string _viewMode = "grid";
+    private double _zoomFactor = 1.0;
+    private int _gridColumnsOverride = 0;
+    private MetaWindow? _metaWindow;
     private bool _loading = true;
     private bool _rendering;
     private bool _changingPowerMode;
@@ -43,10 +47,12 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Directory.CreateDirectory(Path.Combine(_dataRoot, "Profiles"));
+        InitToolbarSelectors();
         LoadConfig();
         RefreshGroups("Todos os grupos");
         _loading = false;
         RefreshAccountList();
+        AccountName.Text = NextDefaultAccountName();
         _lastCpu = _process.TotalProcessorTime;
         _monitor.Tick += (_, _) => UpdateStats();
         _monitor.Start();
@@ -320,14 +326,23 @@ public partial class MainWindow : Window
         }
         if (group == "Sem grupo") group = "";
         var name = AccountName.Text.Trim();
-        if (name.Length == 0) name = $"Conta {_sessions.Count(s => s.Group == group) + 1}";
+        if (name.Length == 0) name = NextDefaultAccountName(group);
         var session = new GameSession(Guid.NewGuid().ToString("N"), group, name, url);
         _sessions.Add(session);
         RefreshGroups(string.IsNullOrEmpty(group) ? "Sem grupo" : group);
         RefreshAccountList(session);
+        AccountName.Text = NextDefaultAccountName(group);
         SaveConfig();
         await InitializeBrowser(session);
         RenderSessions();
+    }
+
+    private string NextDefaultAccountName(string? group = null)
+    {
+        int count = group == null ? _sessions.Count : _sessions.Count(s => s.Group == group);
+        int n = count + 1;
+        while (_sessions.Any(s => string.Equals(s.Name, $"Conta {n}", StringComparison.OrdinalIgnoreCase))) n++;
+        return $"Conta {n}";
     }
 
     private async System.Threading.Tasks.Task InitializeBrowser(GameSession session)
@@ -339,6 +354,7 @@ public partial class MainWindow : Window
             session.Environment = environment;
             if (!_sessions.Contains(session)) return;
             await session.Browser.EnsureCoreWebView2Async(environment);
+            session.Browser.ZoomFactor = _zoomFactor;
             session.LastMemoryTarget = null;
             session.Browser.CoreWebView2.IsMuted = session.Mode == "eco";
             ApplyMemoryTarget(session, session.Mode == "eco" || _viewMode == "list");
@@ -512,7 +528,9 @@ public partial class MainWindow : Window
             GridScroll.Visibility = _viewMode == "grid" ? Visibility.Visible : Visibility.Collapsed;
             ListScroll.Visibility = _viewMode == "list" ? Visibility.Visible : Visibility.Collapsed;
             ListRows.Children.Clear();
-            Tiles.Columns = visible.Count <= 1 ? 1 : visible.Count <= 4 ? 2 : visible.Count <= 9 ? 3 : 4;
+            Tiles.Columns = _gridColumnsOverride > 0
+                ? _gridColumnsOverride
+                : visible.Count <= 1 ? 1 : visible.Count <= 4 ? 2 : visible.Count <= 9 ? 3 : 4;
             foreach (var session in _sessions.Where(s => !visible.Contains(s)).Concat(visible))
             {
                 if (session.Mode == "standby")
@@ -677,6 +695,190 @@ public partial class MainWindow : Window
     }
 
     private void Window_Closing(object? sender, CancelEventArgs e) { _monitor.Stop(); SaveConfig(); }
+
+    private void InitToolbarSelectors()
+    {
+        GridColsSelector.Items.Add(new ComboBoxItem { Content = "Grade: Auto", Tag = 0 });
+        for (int c = 1; c <= 4; c++) GridColsSelector.Items.Add(new ComboBoxItem { Content = $"{c} coluna{(c > 1 ? "s" : "")}", Tag = c });
+        GridColsSelector.SelectedIndex = 0;
+
+        foreach (var (label, factor) in new[] { ("Zoom 70%", 0.70), ("Zoom 80%", 0.80), ("Zoom 90%", 0.90), ("Zoom 100%", 1.00), ("Zoom 110%", 1.10) })
+            ZoomSelector.Items.Add(new ComboBoxItem { Content = label, Tag = factor });
+        ZoomSelector.SelectedIndex = 3;
+    }
+
+    private void PresetPokeAfk_Click(object sender, RoutedEventArgs e)
+    {
+        Address.Text = "https://pokeafk.io";
+        AccountName.Focus();
+        AccountName.SelectAll();
+    }
+
+    private void AddInput_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            Add_Click(sender, new RoutedEventArgs());
+        }
+    }
+
+    private async void BatchAdd_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Window
+        {
+            Owner = this,
+            Title = "Adicionar contas em lote",
+            Width = 380,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = Background,
+            Foreground = Foreground
+        };
+        var panel = new StackPanel { Margin = new Thickness(18) };
+        panel.Children.Add(new TextBlock { Text = "URL do jogo (HTTPS):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
+        var urlBox = new TextBox { Text = ValidUrl(Address.Text.Trim(), out _) ? Address.Text.Trim() : "https://pokeafk.io", Height = 30, Margin = new Thickness(0, 0, 0, 10) };
+        panel.Children.Add(urlBox);
+
+        panel.Children.Add(new TextBlock { Text = "Prefixo do nome (ex: Conta):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
+        var prefixBox = new TextBox { Text = "Conta", Height = 30, Margin = new Thickness(0, 0, 0, 10) };
+        panel.Children.Add(prefixBox);
+
+        panel.Children.Add(new TextBlock { Text = "Quantidade de contas (1 a 10):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
+        var qtyBox = new TextBox { Text = "3", Height = 30, Margin = new Thickness(0, 0, 0, 10) };
+        panel.Children.Add(qtyBox);
+
+        panel.Children.Add(new TextBlock { Text = "Grupo de destino:", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
+        var groupPicker = new ComboBox { Height = 30, Style = (Style)FindResource(typeof(ComboBox)), Margin = new Thickness(0, 0, 0, 14) };
+        groupPicker.Items.Add("Sem grupo");
+        foreach (var g in _groups) groupPicker.Items.Add(g);
+        groupPicker.SelectedItem = _groups.Contains(CurrentGroup) ? CurrentGroup : "Sem grupo";
+        panel.Children.Add(groupPicker);
+
+        var ok = new Button { Content = "+ Criar contas", IsDefault = true, Background = new SolidColorBrush(Color.FromRgb(24, 172, 99)), BorderBrush = new SolidColorBrush(Color.FromRgb(65, 236, 139)), FontWeight = FontWeights.Bold };
+        ok.Click += (_, _) => dialog.DialogResult = true;
+        panel.Children.Add(ok);
+        var cancel = new Button { Content = "Cancelar", IsCancel = true, Margin = new Thickness(0, 6, 0, 0) };
+        panel.Children.Add(cancel);
+        dialog.Content = panel;
+
+        if (dialog.ShowDialog() != true) return;
+        var url = urlBox.Text.Trim();
+        if (!ValidUrl(url, out var uri)) { MessageBox.Show("Informe uma URL HTTPS válida."); return; }
+        if (!int.TryParse(qtyBox.Text.Trim(), out int qty) || qty < 1 || qty > 10) { MessageBox.Show("Informe uma quantidade entre 1 e 10."); return; }
+
+        var prefix = prefixBox.Text.Trim();
+        if (prefix.Length == 0) prefix = "Conta";
+        var selectedGroup = groupPicker.SelectedItem as string ?? "Sem grupo";
+        var group = selectedGroup == "Sem grupo" ? "" : selectedGroup;
+
+        var added = new List<GameSession>();
+        int num = 1;
+        for (int i = 0; i < qty; i++)
+        {
+            while (_sessions.Any(s => string.Equals(s.Name, $"{prefix} {num}", StringComparison.OrdinalIgnoreCase))) num++;
+            var session = new GameSession(Guid.NewGuid().ToString("N"), group, $"{prefix} {num}", url);
+            _sessions.Add(session);
+            added.Add(session);
+            num++;
+        }
+
+        RefreshGroups(string.IsNullOrEmpty(group) ? "Sem grupo" : group);
+        RefreshAccountList(added.FirstOrDefault());
+        AccountName.Text = NextDefaultAccountName(group);
+        SaveConfig();
+        foreach (var s in added) await InitializeBrowser(s);
+        RenderSessions();
+    }
+
+    private void GridCols_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || GridColsSelector.SelectedItem is not ComboBoxItem item || item.Tag is not int cols) return;
+        _gridColumnsOverride = cols;
+        if (_viewMode == "grid") RenderSessions();
+    }
+
+    private void Zoom_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || ZoomSelector.SelectedItem is not ComboBoxItem item || item.Tag is not double zoom) return;
+        _zoomFactor = zoom;
+        foreach (var session in _sessions)
+        {
+            if (session.Mode != "standby" && session.Browser.CoreWebView2 != null)
+                session.Browser.ZoomFactor = _zoomFactor;
+        }
+    }
+
+    private void ReloadSelected_Click(object sender, RoutedEventArgs e)
+    {
+        if (Sessions.SelectedItem is not GameSession session || session.Mode == "standby") return;
+        session.Browser.Reload();
+    }
+
+    private void Sessions_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (Sessions.SelectedItem is not GameSession) return;
+        _viewMode = "single";
+        RenderSessions();
+    }
+
+    private void OpenMeta_Click(object sender, RoutedEventArgs e)
+    {
+        if (_metaWindow != null && _metaWindow.IsLoaded)
+        {
+            if (_metaWindow.WindowState == WindowState.Minimized) _metaWindow.WindowState = WindowState.Normal;
+            _metaWindow.Activate();
+            return;
+        }
+        _metaWindow = new MetaWindow(_dataRoot) { Owner = this };
+        _metaWindow.Closed += (_, _) => _metaWindow = null;
+        _metaWindow.Show();
+    }
+
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.F5)
+        {
+            ReloadSelected_Click(sender, new RoutedEventArgs());
+            e.Handled = true;
+            return;
+        }
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != ModifierKeys.Control) return;
+
+        if (e.Key == Key.M && Sessions.SelectedItem is GameSession current)
+        {
+            var targetBtn = current.Mode == "eco" ? NormalMode : EcoMode;
+            PowerMode_Click(targetBtn, new RoutedEventArgs());
+            e.Handled = true;
+            return;
+        }
+
+        int idx = e.Key switch
+        {
+            Key.D1 or Key.NumPad1 => 0,
+            Key.D2 or Key.NumPad2 => 1,
+            Key.D3 or Key.NumPad3 => 2,
+            Key.D4 or Key.NumPad4 => 3,
+            Key.D5 or Key.NumPad5 => 4,
+            Key.D6 or Key.NumPad6 => 5,
+            Key.D7 or Key.NumPad7 => 6,
+            Key.D8 or Key.NumPad8 => 7,
+            Key.D9 or Key.NumPad9 => 8,
+            _ => -1
+        };
+        if (idx >= 0)
+        {
+            var visible = VisibleSessions.ToList();
+            if (idx < visible.Count)
+            {
+                Sessions.SelectedItem = visible[idx];
+                _viewMode = "single";
+                RenderSessions();
+                e.Handled = true;
+            }
+        }
+    }
 
     private sealed class GameSession
     {
