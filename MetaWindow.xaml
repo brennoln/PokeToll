@@ -85,6 +85,7 @@
    <TextBlock Text="POKETOLL / META &amp; GUIA" FontSize="19" FontWeight="Bold" Foreground="#3EE27C" VerticalAlignment="Center" Margin="0,0,20,0"/>
    <Button x:Name="MetaTabBtn" Content="★ Buscador de Meta" Click="MetaTab_Click" Margin="0,0,8,0"/>
    <Button x:Name="TypeTabBtn" Content="⚡ Tabela de Tipos &amp; Ginásios" Click="TypeTab_Click" Margin="0,0,8,0"/>
+   <Button x:Name="IvTabBtn" Content="📊 Calculadora IVs &amp; Naturezas" Click="IvTab_Click"/>
   </StackPanel>
 
   <TextBlock DockPanel.Dock="Bottom" Text="Dica: o meta do PokéAFK muda com atualizações. Você pode adicionar, editar e salvar suas próprias descobertas localmente." Foreground="#9BAFA3" FontSize="11" Margin="0,8,0,0"/>
@@ -204,6 +205,52 @@
      </StackPanel>
     </Border>
    </Grid>
+  </Grid>
+
+  <!-- TAB 3: IV CALCULATOR & NATURE DICTIONARY -->
+  <Grid x:Name="IvView" Visibility="Collapsed">
+   <Grid.ColumnDefinitions>
+    <ColumnDefinition Width="410"/>
+    <ColumnDefinition Width="*"/>
+   </Grid.ColumnDefinitions>
+
+   <Border Grid.Column="0" Background="#17271F" CornerRadius="8" Padding="14" Margin="0,0,12,0">
+    <StackPanel>
+     <TextBlock Text="CALCULADORA DE IVs &amp; NATUREZA" Foreground="#3EE27C" FontWeight="Bold" FontSize="14" Margin="0,0,0,10"/>
+     <UniformGrid Columns="3" Margin="0,0,0,10">
+      <StackPanel Margin="0,0,6,6"><TextBlock Text="HP (0-31)" Foreground="#A7BFAE" FontSize="11"/><TextBox x:Name="IvHp" Text="31" TextChanged="IvInputChanged"/></StackPanel>
+      <StackPanel Margin="0,0,6,6"><TextBlock Text="ATQ (0-31)" Foreground="#A7BFAE" FontSize="11"/><TextBox x:Name="IvAtk" Text="31" TextChanged="IvInputChanged"/></StackPanel>
+      <StackPanel Margin="0,0,0,6"><TextBlock Text="DEF (0-31)" Foreground="#A7BFAE" FontSize="11"/><TextBox x:Name="IvDef" Text="27" TextChanged="IvInputChanged"/></StackPanel>
+      <StackPanel Margin="0,0,6,0"><TextBlock Text="AT.E (0-31)" Foreground="#A7BFAE" FontSize="11"/><TextBox x:Name="IvSpa" Text="23" TextChanged="IvInputChanged"/></StackPanel>
+      <StackPanel Margin="0,0,6,0"><TextBlock Text="DF.E (0-31)" Foreground="#A7BFAE" FontSize="11"/><TextBox x:Name="IvSpd" Text="22" TextChanged="IvInputChanged"/></StackPanel>
+      <StackPanel><TextBlock Text="VEL (0-31)" Foreground="#A7BFAE" FontSize="11"/><TextBox x:Name="IvSpe" Text="29" TextChanged="IvInputChanged"/></StackPanel>
+     </UniformGrid>
+
+     <TextBlock Text="Natureza do Pokémon:" Foreground="#A7BFAE" FontSize="11" Margin="0,0,0,3"/>
+     <ComboBox x:Name="IvNatureCombo" Height="30" SelectionChanged="IvInputChanged" Margin="0,0,0,10"/>
+
+     <TextBlock Text="Tipo de Pokémon que você está avaliando:" Foreground="#A7BFAE" FontSize="11" Margin="0,0,0,3"/>
+     <ComboBox x:Name="IvRoleCombo" Height="30" SelectionChanged="IvInputChanged" Margin="0,0,0,12"/>
+
+     <Border Background="#101C16" BorderBrush="#355A43" BorderThickness="1" CornerRadius="7" Padding="12">
+      <StackPanel>
+       <TextBlock x:Name="IvSummaryTitle" Text="Tier 1 — 88%" FontSize="18" FontWeight="Bold" Foreground="#3EE27C" Margin="0,0,0,4"/>
+       <TextBlock x:Name="IvNatureEffect" Text="Natureza: ..." Foreground="#EAF8EE" TextWrapping="Wrap" Margin="0,0,0,6"/>
+       <TextBlock x:Name="IvVerdict" Text="Veredito: ..." Foreground="#F5CC80" FontWeight="SemiBold" TextWrapping="Wrap"/>
+      </StackPanel>
+     </Border>
+    </StackPanel>
+   </Border>
+
+   <DockPanel Grid.Column="1" Background="#17271F" Margin="0">
+    <StackPanel DockPanel.Dock="Top" Margin="12,12,12,8">
+     <TextBlock Text="DICIONÁRIO DE NATUREZAS" Foreground="#3EE27C" FontWeight="Bold" FontSize="14" Margin="0,0,0,6"/>
+     <TextBox x:Name="NatureSearchBox" Height="30" VerticalContentAlignment="Center" TextChanged="NatureSearchChanged" ToolTip="Filtrar por nome (ex: Adamant) ou atributo (ATQ, AT.E, VEL)"/>
+    </StackPanel>
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12,0,12,12">
+     <StackPanel x:Name="NatureListPanel"/>
+    </ScrollViewer>
+   </DockPanel>
   </Grid>
  </DockPanel>
 </Window>

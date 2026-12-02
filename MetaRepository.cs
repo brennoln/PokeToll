@@ -230,3 +230,46 @@ public static class TypeChart
         return mult;
     }
 }
+
+public sealed record NatureInfo(string Name, string UpStat, string DownStat, string BestFor);
+
+public static class NatureChart
+{
+    public static readonly NatureInfo[] All =
+    {
+        new("Adamant", "ATQ (+10%)", "AT.E (-10%)", "Atacante Físico (Gyarados, Scizor, Golem)"),
+        new("Jolly", "VEL (+10%)", "AT.E (-10%)", "Atacante Físico Rápido (Gyarados, Scyther)"),
+        new("Modest", "AT.E (+10%)", "ATQ (-10%)", "Atacante Especial (Alakazam, Blastoise, Gengar)"),
+        new("Timid", "VEL (+10%)", "ATQ (-10%)", "Atacante Especial Rápido (Alakazam, Gengar)"),
+        new("Brave", "ATQ (+10%)", "VEL (-10%)", "Tanque Físico Lento (Golem, Snorlax)"),
+        new("Quiet", "AT.E (+10%)", "VEL (-10%)", "Atacante Especial Lento"),
+        new("Impish", "DEF (+10%)", "AT.E (-10%)", "Tanque Físico (Golem, Steelix)"),
+        new("Careful", "DF.E (+10%)", "AT.E (-10%)", "Tanque Especial Físico (Snorlax)"),
+        new("Bold", "DEF (+10%)", "ATQ (-10%)", "Tanque Especial (Blastoise)"),
+        new("Calm", "DF.E (+10%)", "ATQ (-10%)", "Suporte / Tanque Especial"),
+        new("Naughty", "ATQ (+10%)", "DF.E (-10%)", "Atacante Físico (menos defesa esp.)"),
+        new("Lonely", "ATQ (+10%)", "DEF (-10%)", "Atacante Físico"),
+        new("Mild", "AT.E (+10%)", "DEF (-10%)", "Atacante Especial"),
+        new("Rash", "AT.E (+10%)", "DF.E (-10%)", "Atacante Especial"),
+        new("Naive", "VEL (+10%)", "DF.E (-10%)", "Atacante Misto / Rápido"),
+        new("Hasty", "VEL (+10%)", "DEF (-10%)", "Atacante Misto / Rápido"),
+        new("Relaxed", "DEF (+10%)", "VEL (-10%)", "Tanque Lento"),
+        new("Sassy", "DF.E (+10%)", "VEL (-10%)", "Tanque Especial Lento"),
+        new("Lax", "DEF (+10%)", "DF.E (-10%)", "Defensivo Físico"),
+        new("Gentle", "DF.E (+10%)", "DEF (-10%)", "Defensivo Especial"),
+        new("Bashful", "Neutra", "Neutra", "Equilibrada (sem bônus nem perda)"),
+        new("Docile", "Neutra", "Neutra", "Equilibrada (sem bônus nem perda)"),
+        new("Hardy", "Neutra", "Neutra", "Equilibrada (sem bônus nem perda)"),
+        new("Quirky", "Neutra", "Neutra", "Equilibrada (sem bônus nem perda)"),
+        new("Serious", "Neutra", "Neutra", "Equilibrada (sem bônus nem perda)")
+    };
+
+    public static string EstimateTier(double percent) => percent switch
+    {
+        >= 80 => "Tier 1",
+        >= 72 => "Tier 2",
+        >= 60 => "Tier 3",
+        >= 45 => "Tier 4",
+        _ => "Tier 5"
+    };
+}

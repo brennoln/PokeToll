@@ -27,6 +27,8 @@ public partial class MainWindow : Window
     private double _zoomFactor = 1.0;
     private int _gridColumnsOverride = 0;
     private MetaWindow? _metaWindow;
+    private readonly DispatcherTimer _huntTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private int _huntSecondsRemaining;
     private bool _loading = true;
     private bool _rendering;
     private bool _changingPowerMode;
@@ -56,6 +58,7 @@ public partial class MainWindow : Window
         _lastCpu = _process.TotalProcessorTime;
         _monitor.Tick += (_, _) => UpdateStats();
         _monitor.Start();
+        _huntTimer.Tick += HuntTimer_Tick;
         Loaded += async (_, _) =>
         {
             foreach (var session in _sessions.ToList()) if (session.Mode != "standby") await InitializeBrowser(session);
@@ -694,7 +697,142 @@ public partial class MainWindow : Window
         }
     }
 
-    private void Window_Closing(object? sender, CancelEventArgs e) { _monitor.Stop(); SaveConfig(); }
+    private void Window_Closing(object? sender, CancelEventArgs e) { _monitor.Stop(); _huntTimer.Stop(); SaveConfig(); }
+
+    private void Timer_Click(object sender, RoutedEventArgs e)
+    {
+        if (_huntTimer.IsEnabled)
+        {
+            _huntTimer.Stop();
+            _huntSecondsRemaining = 0;
+            TimerBtn.Content = "⏱ Timer 15m";
+            TimerBtn.Foreground = new SolidColorBrush(Color.FromRgb(234, 248, 238));
+            return;
+        }
+        _huntSecondsRemaining = 15 * 60;
+        TimerBtn.Foreground = new SolidColorBrush(Color.FromRgb(62, 226, 124));
+        UpdateTimerLabel();
+        _huntTimer.Start();
+    }
+
+    private void HuntTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_huntSecondsRemaining > 0) _huntSecondsRemaining--;
+        UpdateTimerLabel();
+        if (_huntSecondsRemaining > 0) return;
+
+        _huntTimer.Stop();
+        TimerBtn.Content = "⏱ Timer 15m";
+        TimerBtn.Foreground = new SolidColorBrush(Color.FromRgb(234, 248, 238));
+        System.Media.SystemSounds.Exclamation.Play();
+        ShowNotice("⏱ Lembrete de 15 min: confira evolução, Poke Center e Poke Market!");
+        MessageBox.Show(this, "Lembrete de 15 minutos!\n\nHora de checar:\n• Evolução do time (ex: Abra / Wartortle)\n• HP / Poke Center\n• Missões diárias e Poke Market", "PokeToll — Lembrete", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private void UpdateTimerLabel()
+    {
+        var ts = TimeSpan.FromSeconds(_huntSecondsRemaining);
+        TimerBtn.Content = $"⏱ {ts:mm\\:ss} (Parar)";
+    }
+
+    private void Checklist_Click(object sender, RoutedEventArgs e)
+    {
+        var path = Path.Combine(_dataRoot, "checklist.json");
+        var defaultItems = new[]
+        {
+            "Checar evolução do Abra (Kadabra / Alakazam)",
+            "Fazer Missões Diárias de NPCs",
+            "Desafiar Ginásios disponíveis",
+            "Passar no Poke Center / verificar poções",
+            "Checar Poke Market (itens / Shinys / bons IVs)"
+        };
+
+        List<ChecklistItem> items;
+        try
+        {
+            items = File.Exists(path)
+                ? JsonSerializer.Deserialize<List<ChecklistItem>>(File.ReadAllText(path)) ?? new()
+                : defaultItems.Select(t => new ChecklistItem { Text = t }).ToList();
+        }
+        catch { items = defaultItems.Select(t => new ChecklistItem { Text = t }).ToList(); }
+
+        var dialog = new Window
+        {
+            Owner = this,
+            Title = "PokeToll — Checklist Diário & Metas",
+            Width = 420,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = Background,
+            Foreground = Foreground
+        };
+
+        var root = new StackPanel { Margin = new Thickness(18) };
+        root.Children.Add(new TextBlock { Text = "CHECKLIST DE PROGRESSO", Foreground = new SolidColorBrush(Color.FromRgb(62, 226, 124)), FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 10) });
+
+        var listPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+        void RenderChecks()
+        {
+            listPanel.Children.Clear();
+            foreach (var item in items)
+            {
+                var row = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+                var del = new Button { Content = "✕", Padding = new Thickness(6, 2, 6, 2), FontSize = 11, Foreground = new SolidColorBrush(Color.FromRgb(255, 140, 140)) };
+                del.Click += (_, _) => { items.Remove(item); RenderChecks(); };
+                DockPanel.SetDock(del, Dock.Right);
+                row.Children.Add(del);
+
+                var cb = new CheckBox { Content = item.Text, IsChecked = item.Done, Foreground = Brushes.White, VerticalContentAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+                cb.Checked += (_, _) => item.Done = true;
+                cb.Unchecked += (_, _) => item.Done = false;
+                row.Children.Add(cb);
+                listPanel.Children.Add(row);
+            }
+        }
+        RenderChecks();
+        root.Children.Add(listPanel);
+
+        var addRow = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+        var newBox = new TextBox { Height = 30, VerticalContentAlignment = VerticalAlignment.Center };
+        var addBtn = new Button { Content = "+ Add", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(6, 0, 0, 0) };
+        addBtn.Click += (_, _) =>
+        {
+            var txt = newBox.Text.Trim();
+            if (txt.Length == 0) return;
+            items.Add(new ChecklistItem { Text = txt });
+            newBox.Clear();
+            RenderChecks();
+        };
+        DockPanel.SetDock(addBtn, Dock.Right);
+        addRow.Children.Add(addBtn);
+        addRow.Children.Add(newBox);
+        root.Children.Add(addRow);
+
+        var btnBar = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2 };
+        var resetBtn = new Button { Content = "Desmarcar tudo", Margin = new Thickness(0, 0, 4, 0) };
+        resetBtn.Click += (_, _) => { foreach (var i in items) i.Done = false; RenderChecks(); };
+        var closeBtn = new Button { Content = "Salvar e Fechar", Background = new SolidColorBrush(Color.FromRgb(24, 172, 99)), BorderBrush = new SolidColorBrush(Color.FromRgb(65, 236, 139)), FontWeight = FontWeights.Bold, Margin = new Thickness(4, 0, 0, 0) };
+        closeBtn.Click += (_, _) => { dialog.DialogResult = true; };
+        btnBar.Children.Add(resetBtn);
+        btnBar.Children.Add(closeBtn);
+        root.Children.Add(btnBar);
+
+        dialog.Content = root;
+        dialog.ShowDialog();
+        try
+        {
+            Directory.CreateDirectory(_dataRoot);
+            File.WriteAllText(path, JsonSerializer.Serialize(items, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { /* Ignore */ }
+    }
+
+    private sealed class ChecklistItem
+    {
+        public string Text { get; set; } = "";
+        public bool Done { get; set; }
+    }
 
     private void InitToolbarSelectors()
     {

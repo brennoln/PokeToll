@@ -43,22 +43,34 @@ public partial class MetaWindow : Window
         EnemyType1.SelectedItem = "Psíquico";
         EnemyType2.SelectedIndex = 0;
 
+        foreach (var n in NatureChart.All) IvNatureCombo.Items.Add(n.Name);
+        IvNatureCombo.SelectedItem = "Naughty";
+        IvRoleCombo.Items.Add("Atacante Especial (Alakazam, Blastoise, Gengar)");
+        IvRoleCombo.Items.Add("Atacante Físico (Graveler, Gyarados, Scizor)");
+        IvRoleCombo.Items.Add("Tanque / Suporte (Snorlax, Blastoise)");
+        IvRoleCombo.SelectedIndex = 0;
+
         _initializing = false;
-        SelectTab(meta: true);
+        SelectTab(0);
         RenderMetaList();
         RenderTypeChart();
+        UpdateIvCalculation();
+        RenderNatureDictionary();
     }
 
-    private void SelectTab(bool meta)
+    private void SelectTab(int tabIndex)
     {
-        MetaView.Visibility = meta ? Visibility.Visible : Visibility.Collapsed;
-        TypeView.Visibility = meta ? Visibility.Collapsed : Visibility.Visible;
-        MetaTabBtn.Background = new SolidColorBrush(meta ? Color.FromRgb(24, 172, 99) : Color.FromRgb(32, 54, 43));
-        TypeTabBtn.Background = new SolidColorBrush(!meta ? Color.FromRgb(24, 172, 99) : Color.FromRgb(32, 54, 43));
+        MetaView.Visibility = tabIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+        TypeView.Visibility = tabIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+        IvView.Visibility = tabIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+        MetaTabBtn.Background = new SolidColorBrush(tabIndex == 0 ? Color.FromRgb(24, 172, 99) : Color.FromRgb(32, 54, 43));
+        TypeTabBtn.Background = new SolidColorBrush(tabIndex == 1 ? Color.FromRgb(24, 172, 99) : Color.FromRgb(32, 54, 43));
+        IvTabBtn.Background = new SolidColorBrush(tabIndex == 2 ? Color.FromRgb(24, 172, 99) : Color.FromRgb(32, 54, 43));
     }
 
-    private void MetaTab_Click(object sender, RoutedEventArgs e) => SelectTab(true);
-    private void TypeTab_Click(object sender, RoutedEventArgs e) => SelectTab(false);
+    private void MetaTab_Click(object sender, RoutedEventArgs e) => SelectTab(0);
+    private void TypeTab_Click(object sender, RoutedEventArgs e) => SelectTab(1);
+    private void IvTab_Click(object sender, RoutedEventArgs e) => SelectTab(2);
 
     private void FilterChanged(object sender, EventArgs e)
     {
@@ -326,4 +338,102 @@ public partial class MetaWindow : Window
             }
         }
     };
+
+    private void IvInputChanged(object sender, EventArgs e)
+    {
+        if (_initializing) return;
+        UpdateIvCalculation();
+    }
+
+    private void NatureSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_initializing) return;
+        RenderNatureDictionary();
+    }
+
+    private static int ParseIv(TextBox box) =>
+        int.TryParse(box.Text.Trim(), out int val) ? Math.Clamp(val, 0, 31) : 0;
+
+    private void UpdateIvCalculation()
+    {
+        int hp = ParseIv(IvHp), atk = ParseIv(IvAtk), def = ParseIv(IvDef);
+        int spa = ParseIv(IvSpa), spd = ParseIv(IvSpd), spe = ParseIv(IvSpe);
+        int sum = hp + atk + def + spa + spd + spe;
+        double pct = sum / 186.0 * 100.0;
+        string tier = NatureChart.EstimateTier(pct);
+
+        IvSummaryTitle.Text = $"{tier} — {pct:F0}% ({sum}/186 IVs)";
+        IvSummaryTitle.Foreground = new SolidColorBrush(pct >= 80 ? Color.FromRgb(62, 226, 124) : pct >= 70 ? Color.FromRgb(107, 198, 231) : Color.FromRgb(245, 204, 128));
+
+        var natureName = IvNatureCombo.SelectedItem as string ?? "Bashful";
+        var info = NatureChart.All.FirstOrDefault(n => n.Name == natureName) ?? NatureChart.All[0];
+        IvNatureEffect.Text = info.UpStat == "Neutra"
+            ? $"Natureza {info.Name}: Neutra (sem bônus nem penalidade)."
+            : $"Natureza {info.Name}: sobe {info.UpStat} | cai {info.DownStat}.";
+
+        int roleIdx = IvRoleCombo.SelectedIndex;
+        int mainIv = roleIdx == 0 ? spa : roleIdx == 1 ? atk : hp;
+        bool badNature = (roleIdx == 0 && info.DownStat.StartsWith("AT.E")) || (roleIdx == 1 && info.DownStat.StartsWith("ATQ"));
+        bool goodNature = (roleIdx == 0 && (info.UpStat.StartsWith("AT.E") || info.UpStat.StartsWith("VEL")))
+                       || (roleIdx == 1 && (info.UpStat.StartsWith("ATQ") || info.UpStat.StartsWith("VEL")))
+                       || (roleIdx == 2 && (info.UpStat.StartsWith("DEF") || info.UpStat.StartsWith("DF.E")));
+
+        string verdict;
+        if (pct >= 80 && !badNature && mainIv >= 20)
+            verdict = "Veredito: EXCELENTE! Vale muito a pena upar e evoluir.";
+        else if (pct >= 70 && !badNature && mainIv >= 18)
+            verdict = goodNature ? "Veredito: MUITO BOM! Ótimo para progressão e Liga." : "Veredito: BOM! IVs fortes, vale usar até achar natureza perfeita.";
+        else if (badNature)
+            verdict = "Veredito: CUIDADO — a Natureza reduz o atributo principal desse Pokémon. Só use provisoriamente.";
+        else
+            verdict = "Veredito: FRACO/MEDIANO — evite gastar recursos pesados; substitua quando achar Tier 1 ou 2 melhor.";
+
+        IvVerdict.Text = verdict;
+    }
+
+    private void RenderNatureDictionary()
+    {
+        NatureListPanel.Children.Clear();
+        var q = NatureSearchBox.Text.Trim();
+        var items = NatureChart.All.Where(n =>
+            string.IsNullOrEmpty(q)
+            || n.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || n.UpStat.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || n.DownStat.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || n.BestFor.Contains(q, StringComparison.OrdinalIgnoreCase));
+
+        foreach (var n in items)
+        {
+            var card = new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(16, 28, 22)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(42, 74, 56)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(0, 0, 0, 6),
+                Child = new StackPanel
+                {
+                    Children =
+                    {
+                        new TextBlock
+                        {
+                            Text = n.UpStat == "Neutra" ? $"{n.Name}  —  Neutra" : $"{n.Name}  |  +{n.UpStat}   /   {n.DownStat}",
+                            Foreground = new SolidColorBrush(n.UpStat == "Neutra" ? Color.FromRgb(180, 200, 188) : Color.FromRgb(62, 226, 124)),
+                            FontWeight = FontWeights.Bold,
+                            FontSize = 13
+                        },
+                        new TextBlock
+                        {
+                            Text = "Ideal para: " + n.BestFor,
+                            Foreground = new SolidColorBrush(Color.FromRgb(220, 236, 225)),
+                            FontSize = 12,
+                            TextWrapping = TextWrapping.Wrap
+                        }
+                    }
+                }
+            };
+            NatureListPanel.Children.Add(card);
+        }
+    }
 }

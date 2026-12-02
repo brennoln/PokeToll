@@ -49,7 +49,9 @@
    <ComboBox x:Name="GridColsSelector" Width="92" Height="32" SelectionChanged="GridCols_SelectionChanged" Margin="0,0,6,8" ToolTip="Colunas no modo Grade"/>
    <ComboBox x:Name="ZoomSelector" Width="82" Height="32" SelectionChanged="Zoom_SelectionChanged" Margin="0,0,6,8" ToolTip="Zoom das abas"/>
    <Button Content="↻ Recarregar" Click="ReloadSelected_Click" Padding="9,6" Margin="0,0,6,8" ToolTip="Recarregar conta selecionada (F5)"/>
-   <Button Content="★ Meta &amp; Tipos" Click="OpenMeta_Click" Background="#244735" BorderBrush="#3EE27C" Foreground="#3EE27C" FontWeight="Bold" Padding="10,6" Margin="0,0,0,8" ToolTip="Buscar melhores Pokémon do Meta e Tabela de Tipos"/>
+   <Button x:Name="TimerBtn" Content="⏱ Timer 15m" Click="Timer_Click" Padding="9,6" Margin="0,0,6,8" ToolTip="Lembrete de Hunt / Poke Center / Evolução (clique para iniciar/parar)"/>
+   <Button Content="✓ Checklist" Click="Checklist_Click" Padding="9,6" Margin="0,0,6,8" ToolTip="Checklist diário e metas de evolução"/>
+   <Button Content="★ Meta &amp; Tipos" Click="OpenMeta_Click" Background="#244735" BorderBrush="#3EE27C" Foreground="#3EE27C" FontWeight="Bold" Padding="10,6" Margin="0,0,0,8" ToolTip="Buscar melhores Pokémon, Calculadora IVs e Tabela de Tipos"/>
   </WrapPanel>
   <Border DockPanel.Dock="Bottom" Background="#12251B" Padding="14,7">
    <StackPanel Orientation="Horizontal">
