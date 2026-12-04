@@ -2,16 +2,18 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.IO;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Windows.Threading;
+using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 
@@ -19,29 +21,37 @@ namespace BigoDAOIdleHub;
 
 public partial class MainWindow : Window
 {
+    private const string DefaultGameUrl = "https://pokeafk.io";
+    private const string BrowserBackgroundArgs =
+        "--disable-background-timer-throttling " +
+        "--disable-backgrounding-occluded-windows " +
+        "--disable-renderer-backgrounding " +
+        "--autoplay-policy=no-user-gesture-required";
+
     private readonly ObservableCollection<GameSession> _sessions = new();
-    private readonly List<string> _groups = new();
     private readonly string _dataRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BigoDAOIdleHub");
     private string ConfigPath => Path.Combine(_dataRoot, "sessions-v03.json");
-    private string _viewMode = "grid";
+
+    private GameSession? _activeSession;
+    private string _viewMode = "tabs";
     private double _zoomFactor = 1.0;
-    private int _gridColumnsOverride = 0;
-    private MetaWindow? _metaWindow;
-    private readonly DispatcherTimer _huntTimer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private int _huntSecondsRemaining;
+    private bool _ecoBackground = true;
     private bool _loading = true;
     private bool _rendering;
-    private bool _changingPowerMode;
     private bool _updatingStats;
-    private readonly DispatcherTimer _monitor = new() { Interval = TimeSpan.FromSeconds(8) };
+
+    private MetaWindow? _metaWindow;
+    private readonly DispatcherTimer _monitor = new() { Interval = TimeSpan.FromSeconds(5) };
+    private readonly DispatcherTimer _huntTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private DispatcherTimer? _noticeTimer;
+    private int _huntSecondsRemaining;
+
     private readonly Process _process = Process.GetCurrentProcess();
     private readonly Dictionary<int, (TimeSpan Cpu, DateTime At)> _browserSamples = new();
     private readonly Dictionary<int, double> _browserCpu = new();
     private readonly Dictionary<int, long> _processRam = new();
     private readonly Dictionary<string, List<int>> _sessionPids = new();
     private readonly Dictionary<int, string> _pidOwner = new();
-    private double _totalWebCpu;
-    private long _totalWebRam;
     private TimeSpan _lastCpu;
     private DateTime _lastSample = DateTime.UtcNow;
 
@@ -49,25 +59,35 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Directory.CreateDirectory(Path.Combine(_dataRoot, "Profiles"));
-        InitToolbarSelectors();
+
+        foreach (var (label, factor) in new[] { ("Zoom 75%", 0.75), ("Zoom 85%", 0.85), ("Zoom 90%", 0.90), ("Zoom 100%", 1.00), ("Zoom 110%", 1.10) })
+            ZoomSelector.Items.Add(new ComboBoxItem { Content = label, Tag = factor });
+        ZoomSelector.SelectedIndex = 3;
+
         LoadConfig();
-        RefreshGroups("Todos os grupos");
+        _activeSession = _sessions.FirstOrDefault();
         _loading = false;
-        RefreshAccountList();
-        AccountName.Text = NextDefaultAccountName();
+
         _lastCpu = _process.TotalProcessorTime;
         _monitor.Tick += (_, _) => UpdateStats();
         _monitor.Start();
         _huntTimer.Tick += HuntTimer_Tick;
+
         Loaded += async (_, _) =>
         {
-            foreach (var session in _sessions.ToList()) if (session.Mode != "standby") await InitializeBrowser(session);
-            RenderSessions();
+            UpdateToolbarState();
+            RenderAll();
+            foreach (var session in _sessions.ToList())
+            {
+                if (!session.Paused) await InitializeBrowser(session);
+            }
+            RenderAll();
             UpdateStats();
         };
     }
 
-    // Windows 11 private resident memory, excluding shared working-set pages.
+    #region Memory & Performance Monitoring
+
     [StructLayout(LayoutKind.Sequential)]
     private struct MemoryCountersEx2
     {
@@ -76,6 +96,7 @@ public partial class MainWindow : Window
             QuotaPeakNonPagedPool, QuotaNonPagedPool, Pagefile, PeakPagefile,
             PrivateUsage, PrivateWorkingSet, SharedCommit;
     }
+
     [DllImport("psapi.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetProcessMemoryInfo(IntPtr process, ref MemoryCountersEx2 counters, uint size);
@@ -86,10 +107,9 @@ public partial class MainWindow : Window
         var counters = new MemoryCountersEx2 { Size = size };
         if (GetProcessMemoryInfo(process.Handle, ref counters, size))
             return (long)counters.PrivateWorkingSet.ToUInt64();
-        throw new InvalidOperationException("Memória privada residente indisponível neste Windows.");
+        return process.WorkingSet64;
     }
 
-    // Optional runtime feature: no suspension, navigation or forced working-set trim.
     private static void ApplyMemoryTarget(GameSession session, bool low)
     {
         try
@@ -101,7 +121,7 @@ public partial class MainWindow : Window
             property.SetValue(core, Enum.Parse(property.PropertyType, low ? "Low" : "Normal"));
             session.LastMemoryTarget = low;
         }
-        catch (Exception ex) { Debug.WriteLine("Memory target unavailable: " + ex.Message); }
+        catch { /* Ignored if runtime doesn't expose MemoryUsageTargetLevel */ }
     }
 
     private void UpdateStats()
@@ -114,18 +134,18 @@ public partial class MainWindow : Window
             var now = DateTime.UtcNow;
             var cpu = _process.TotalProcessorTime;
             var elapsed = (now - _lastSample).TotalMilliseconds;
-            var percentage = elapsed > 0 ? Math.Max(0, (cpu - _lastCpu).TotalMilliseconds / elapsed / Environment.ProcessorCount * 100) : 0;
+            var appCpu = elapsed > 0 ? Math.Max(0, (cpu - _lastCpu).TotalMilliseconds / elapsed / Environment.ProcessorCount * 100) : 0;
             _lastCpu = cpu;
             _lastSample = now;
-            // Each account has its own WebView2 user-data environment. Collect all
-            // browser/renderer/GPU/utility PIDs, deduplicating shared processes.
+
             var activePids = new HashSet<int>();
             _sessionPids.Clear();
             _pidOwner.Clear();
+
             foreach (var session in _sessions)
             {
                 var pids = new List<int>();
-                if (session.Mode != "standby" && session.Environment != null)
+                if (!session.Paused && session.Environment != null)
                 {
                     try
                     {
@@ -138,18 +158,18 @@ public partial class MainWindow : Window
                             if (!_pidOwner.ContainsKey(pid)) _pidOwner[pid] = session.Id;
                         }
                     }
-                    catch { /* Environment may be shutting down */ }
+                    catch { /* Environment shutting down */ }
                 }
                 _sessionPids[session.Id] = pids;
             }
+
             foreach (var pid in activePids)
             {
                 try
                 {
                     using var proc = Process.GetProcessById(pid);
                     proc.Refresh();
-                    try { _processRam[pid] = ResidentPrivateBytes(proc); }
-                    catch { _processRam.Remove(pid); }
+                    _processRam[pid] = ResidentPrivateBytes(proc);
                     var total = proc.TotalProcessorTime;
                     if (_browserSamples.TryGetValue(pid, out var old))
                     {
@@ -160,31 +180,28 @@ public partial class MainWindow : Window
                 }
                 catch { _browserCpu.Remove(pid); _browserSamples.Remove(pid); _processRam.Remove(pid); }
             }
+
             foreach (var pid in _browserSamples.Keys.Where(p => !activePids.Contains(p)).ToList())
-            { _browserSamples.Remove(pid); _browserCpu.Remove(pid); _processRam.Remove(pid); }
-            _totalWebRam = activePids.Sum(pid => _processRam.GetValueOrDefault(pid));
-            _totalWebCpu = activePids.Sum(pid => _browserCpu.GetValueOrDefault(pid));
-            SessionStats.Text = $"{_sessions.Count} sessões  •  {_groups.Count} grupos";
-            if (_viewMode == "list")
             {
-                // Refresh values without rebuilding the rows or changing the selection.
-                var current = VisibleSessions.ToList();
-                for (int i = 0; i < Math.Min(current.Count, ListRows.Children.Count); i++)
-                {
-                    if (ListRows.Children[i] is Grid row)
-                    {
-                        var ramCell = row.Children.OfType<TextBlock>().FirstOrDefault(t => Grid.GetColumn(t) == 1);
-                        if (ramCell != null) ramCell.Text = BrowserRamLabel(current[i]);
-                        var cpuCell = row.Children.OfType<TextBlock>().FirstOrDefault(t => Grid.GetColumn(t) == 2);
-                        if (cpuCell != null) cpuCell.Text = BrowserCpuLabel(current[i]);
-                    }
-                }
+                _browserSamples.Remove(pid);
+                _browserCpu.Remove(pid);
+                _processRam.Remove(pid);
             }
-            ResourceStats.Text = $"WebView2: {(activePids.Any(pid => !_processRam.ContainsKey(pid)) ? "parcial " : "")}{_totalWebRam / 1048576.0:F0} MB RAM priv.  •  CPU {_totalWebCpu:F1}%  |  App: {_process.WorkingSet64 / 1048576.0:F0} MB / {percentage:F1}%";
+
+            long totalWebRam = activePids.Sum(pid => _processRam.GetValueOrDefault(pid));
+            double totalWebCpu = activePids.Sum(pid => _browserCpu.GetValueOrDefault(pid));
+            int runningCount = _sessions.Count(s => !s.Paused);
+
+            SessionStats.Text = $"{_sessions.Count} conta(s) ({runningCount} rodando em 2º plano)";
+            ResourceStats.Text = $"RAM total: {(totalWebRam + _process.WorkingSet64) / 1048576.0:F0} MB  •  CPU: {totalWebCpu + appCpu:F1}%";
         }
-        catch { ResourceStats.Text = "Medição indisponível"; }
+        catch { ResourceStats.Text = "RAM / CPU indisponível"; }
         finally { _updatingStats = false; }
     }
+
+    #endregion
+
+    #region Persistence & WebView2 Initialization
 
     private void LoadConfig()
     {
@@ -193,321 +210,90 @@ public partial class MainWindow : Window
             if (!File.Exists(ConfigPath)) return;
             var saved = JsonSerializer.Deserialize<SavedConfig>(File.ReadAllText(ConfigPath));
             if (saved is null) return;
-            _groups.AddRange(saved.Groups.Where(g => !string.IsNullOrWhiteSpace(g)).Distinct());
+
+            _zoomFactor = saved.ZoomFactor is >= 0.5 and <= 1.5 ? saved.ZoomFactor : 1.0;
+            _ecoBackground = saved.EcoBackground;
+
             foreach (var entry in saved.Sessions)
             {
                 if (!Guid.TryParse(entry.Id, out _) || !ValidUrl(entry.Url, out _)) continue;
-                if (!string.IsNullOrWhiteSpace(entry.Group) && !_groups.Contains(entry.Group)) _groups.Add(entry.Group);
-                _sessions.Add(new GameSession(entry.Id, entry.Group, entry.Name, entry.Url) { Mode = entry.Mode is "eco" or "standby" ? entry.Mode : "normal" });
+                _sessions.Add(new GameSession(entry.Id, entry.Name, entry.Url)
+                {
+                    Paused = entry.Mode == "standby",
+                    Muted = entry.Mode == "eco"
+                });
             }
         }
-        catch (Exception ex) { MessageBox.Show("Não foi possível carregar os perfis salvos: " + ex.Message); }
+        catch (Exception ex) { MessageBox.Show("Erro ao carregar contas salvas: " + ex.Message); }
     }
 
     private void SaveConfig()
     {
         try
         {
+            Directory.CreateDirectory(_dataRoot);
             var config = new SavedConfig
             {
-                Groups = _groups.ToList(),
-                Sessions = _sessions.Select(s => new SavedSession { Id = s.Id, Group = s.Group, Name = s.Name, Url = PersistentUrl(s.Url), Mode = s.Mode }).ToList()
+                ZoomFactor = _zoomFactor,
+                EcoBackground = _ecoBackground,
+                Sessions = _sessions.Select(s => new SavedSession
+                {
+                    Id = s.Id,
+                    Name = s.Name,
+                    Url = PersistentUrl(s.Url),
+                    Mode = s.Paused ? "standby" : s.Muted ? "eco" : "normal"
+                }).ToList()
             };
             var temp = ConfigPath + ".tmp";
             File.WriteAllText(temp, JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true }));
             File.Move(temp, ConfigPath, true);
         }
-        catch (Exception ex) { MessageBox.Show("Não foi possível salvar as sessões: " + ex.Message); }
+        catch { /* Ignore save errors on close */ }
     }
 
-    private static bool ValidUrl(string input, out Uri? uri)
-    {
-        return Uri.TryCreate(input, UriKind.Absolute, out uri) && uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo);
-    }
+    private static bool ValidUrl(string input, out Uri? uri) =>
+        Uri.TryCreate(input, UriKind.Absolute, out uri) && uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo);
 
-    // Do not persist query strings or fragments, which may contain login tokens.
-    private static string PersistentUrl(string url)
-    {
-        if (!ValidUrl(url, out var uri)) return "";
-        return uri!.GetLeftPart(UriPartial.Path);
-    }
+    private static string PersistentUrl(string url) =>
+        ValidUrl(url, out var uri) ? uri!.GetLeftPart(UriPartial.Path) : DefaultGameUrl;
 
-    private string CurrentGroup => GroupFilter.SelectedItem as string ?? "Todos os grupos";
-    // The persisted collection is the actual visual order, even across groups.
-    private IEnumerable<GameSession> VisibleSessions => _sessions
-        .Where(s => CurrentGroup == "Todos os grupos" || s.Group == (CurrentGroup == "Sem grupo" ? "" : CurrentGroup));
-
-    private void RefreshGroups(string? selected = null)
-    {
-        selected ??= CurrentGroup;
-        GroupFilter.Items.Clear();
-        GroupFilter.Items.Add("Todos os grupos");
-        GroupFilter.Items.Add("Sem grupo");
-        foreach (var group in _groups) GroupFilter.Items.Add(group);
-        GroupFilter.SelectedItem = GroupFilter.Items.Contains(selected) ? selected : "Todos os grupos";
-    }
-
-    private void CreateGroup_Click(object sender, RoutedEventArgs e)
-    {
-        var group = GroupName.Text.Trim();
-        if (!ValidGroupName(group)) return;
-        _groups.Add(group);
-        GroupName.Clear();
-        UpdateGroups(group);
-    }
-
-    private bool ValidGroupName(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name) || name.Length > 80 ||
-            string.Equals(name, "Todos os grupos", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(name, "Sem grupo", StringComparison.OrdinalIgnoreCase) ||
-            _groups.Contains(name, StringComparer.OrdinalIgnoreCase))
-        { MessageBox.Show("Escolha um nome único para o grupo (até 80 caracteres)."); return false; }
-        return true;
-    }
-
-    private void UpdateGroups(string filter, GameSession? selected = null)
-    {
-        _loading = true;
-        try { RefreshGroups(filter); } finally { _loading = false; }
-        RefreshAccountList(selected);
-        SaveConfig();
-        RenderSessions();
-    }
-
-    private void RenameGroup_Click(object sender, RoutedEventArgs e)
-    {
-        var old = CurrentGroup;
-        if (!_groups.Contains(old)) { MessageBox.Show("Selecione um grupo para renomear."); return; }
-        var name = GroupName.Text.Trim();
-        if (!ValidGroupName(name)) return;
-        _groups[_groups.IndexOf(old)] = name;
-        foreach (var session in _sessions.Where(s => s.Group == old)) session.Group = name;
-        GroupName.Clear();
-        UpdateGroups(name, Sessions.SelectedItem as GameSession);
-    }
-
-    private void DeleteGroup_Click(object sender, RoutedEventArgs e)
-    {
-        var group = CurrentGroup;
-        if (!_groups.Contains(group)) { MessageBox.Show("Selecione um grupo para excluir."); return; }
-        if (MessageBox.Show($"Excluir o grupo {group}? As contas serão mantidas em Sem grupo.", "Excluir grupo", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-        foreach (var session in _sessions.Where(s => s.Group == group)) session.Group = "";
-        _groups.Remove(group);
-        UpdateGroups("Todos os grupos", Sessions.SelectedItem as GameSession);
-    }
-
-    private void MoveGroup_Click(object sender, RoutedEventArgs e)
-    {
-        if (Sessions.SelectedItem is not GameSession session) { MessageBox.Show("Selecione uma conta."); return; }
-        var picker = new ComboBox { Margin = new Thickness(0,8,0,12), ItemsSource = new[] { "Sem grupo" }.Concat(_groups).ToList(), SelectedItem = string.IsNullOrEmpty(session.Group) ? "Sem grupo" : session.Group };
-        picker.Style = (Style)FindResource(typeof(ComboBox));
-        var dialog = new Window { Owner = this, Title = "Mover conta", Width = 340, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize, Background = Background, Foreground = Foreground };
-        var panel = new StackPanel { Margin = new Thickness(18) };
-        panel.Children.Add(new TextBlock { Text = session.Display, TextWrapping = TextWrapping.Wrap });
-        panel.Children.Add(picker);
-        var ok = new Button { Content = "Mover conta", IsDefault = true };
-        ok.Click += (_, _) => { dialog.DialogResult = true; };
-        panel.Children.Add(ok);
-        var cancel = new Button { Content = "Cancelar", IsCancel = true, Margin = new Thickness(0,6,0,0) };
-        panel.Children.Add(cancel);
-        dialog.Content = panel;
-        if (dialog.ShowDialog() != true || picker.SelectedItem is not string destination) return;
-        session.Group = destination == "Sem grupo" ? "" : destination;
-        UpdateGroups(destination, session);
-    }
-
-    private async void Add_Click(object sender, RoutedEventArgs e)
-    {
-        var url = Address.Text.Trim();
-        if (!ValidUrl(url, out var uri)) { MessageBox.Show("Informe uma URL HTTPS válida."); return; }
-        var group = CurrentGroup;
-        if (group == "Todos os grupos")
-        {
-            group = uri!.Host;
-            if (!_groups.Contains(group)) _groups.Add(group);
-        }
-        if (group == "Sem grupo") group = "";
-        var name = AccountName.Text.Trim();
-        if (name.Length == 0) name = NextDefaultAccountName(group);
-        var session = new GameSession(Guid.NewGuid().ToString("N"), group, name, url);
-        _sessions.Add(session);
-        RefreshGroups(string.IsNullOrEmpty(group) ? "Sem grupo" : group);
-        RefreshAccountList(session);
-        AccountName.Text = NextDefaultAccountName(group);
-        SaveConfig();
-        await InitializeBrowser(session);
-        RenderSessions();
-    }
-
-    private string NextDefaultAccountName(string? group = null)
-    {
-        int count = group == null ? _sessions.Count : _sessions.Count(s => s.Group == group);
-        int n = count + 1;
-        while (_sessions.Any(s => string.Equals(s.Name, $"Conta {n}", StringComparison.OrdinalIgnoreCase))) n++;
-        return $"Conta {n}";
-    }
-
-    private async System.Threading.Tasks.Task InitializeBrowser(GameSession session)
+    private async Task InitializeBrowser(GameSession session)
     {
         try
         {
             var folder = Path.Combine(_dataRoot, "Profiles", session.Id);
-            var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: folder);
+            var options = new CoreWebView2EnvironmentOptions(BrowserBackgroundArgs);
+            var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: folder, options: options);
             session.Environment = environment;
             if (!_sessions.Contains(session)) return;
+
             await session.Browser.EnsureCoreWebView2Async(environment);
             session.Browser.ZoomFactor = _zoomFactor;
             session.LastMemoryTarget = null;
-            session.Browser.CoreWebView2.IsMuted = session.Mode == "eco";
-            ApplyMemoryTarget(session, session.Mode == "eco" || _viewMode == "list");
+
             var core = session.Browser.CoreWebView2;
+            core.IsMuted = session.Muted;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreHostObjectsAllowed = false;
             core.Settings.IsWebMessageEnabled = false;
-            core.PermissionRequested += (_, args) =>
-            {
-                args.State = CoreWebView2PermissionState.Deny;
-                args.SavesInProfile = false;
-            };
-            core.DownloadStarting += (_, args) => { args.Cancel = true; args.Handled = true; ShowNotice("Download bloqueado por segurança."); };
-            core.NewWindowRequested += (_, args) => { args.Handled = true; ShowNotice("Pop-up bloqueado por segurança."); };
+            core.PermissionRequested += (_, args) => { args.State = CoreWebView2PermissionState.Deny; args.SavesInProfile = false; };
+            core.DownloadStarting += (_, args) => { args.Cancel = true; args.Handled = true; ShowNotice("Download bloqueado."); };
+            core.NewWindowRequested += (_, args) => { args.Handled = true; ShowNotice("Pop-up bloqueado."); };
             core.LaunchingExternalUriScheme += (_, args) => { args.Cancel = true; };
-            session.Browser.CoreWebView2.NavigationStarting += (sender, args) =>
+            core.NavigationStarting += (_, args) =>
             {
-                if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var target) ||
-                    (!ValidUrl(args.Uri, out _) && args.Uri != "about:blank")) args.Cancel = true;
+                if (!ValidUrl(args.Uri, out Uri? _) && args.Uri != "about:blank") args.Cancel = true;
             };
+
+            ApplyMemoryTarget(session, _ecoBackground && session != _activeSession && _viewMode == "tabs");
             session.Browser.Source = new Uri(session.Url);
         }
-        catch (Exception ex) { MessageBox.Show($"Falha ao abrir {session.Display}: {ex.Message}"); }
+        catch (Exception ex) { ShowNotice($"Erro ao abrir {session.Name}: {ex.Message}"); }
     }
 
-    private DispatcherTimer? _noticeTimer;
-    private void ShowNotice(string message)
-    {
-        SecurityNotice.Text = message;
-        _noticeTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
-        _noticeTimer.Stop();
-        _noticeTimer.Tick -= ClearNotice;
-        _noticeTimer.Tick += ClearNotice;
-        _noticeTimer.Start();
-    }
-    private void ClearNotice(object? sender, EventArgs e) { _noticeTimer?.Stop(); SecurityNotice.Text = ""; }
+    #endregion
 
-    private void GroupFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_loading) return;
-        RefreshAccountList(Sessions.SelectedItem as GameSession);
-        RenderSessions();
-    }
-
-    private void MoveUp_Click(object sender, RoutedEventArgs e) => MoveSelected(-1);
-    private void MoveDown_Click(object sender, RoutedEventArgs e) => MoveSelected(1);
-
-    private void MoveSelected(int direction)
-    {
-        if (Sessions.SelectedItem is not GameSession session) return;
-        // Move against the visible list, including accounts from other groups
-        // when "Todos os grupos" is selected.
-        var visible = VisibleSessions.ToList();
-        var index = visible.IndexOf(session);
-        var next = index + direction;
-        if (next < 0 || next >= visible.Count) return;
-        var other = visible[next];
-        var a = _sessions.IndexOf(session);
-        var b = _sessions.IndexOf(other);
-        _sessions[a] = other;
-        _sessions[b] = session;
-        SaveConfig();
-        RefreshAccountList(session);
-        RenderSessions();
-    }
-
-    private void RefreshAccountList(GameSession? selected = null)
-    {
-        var items = VisibleSessions.ToList();
-        Sessions.ItemsSource = null;
-        Sessions.ItemsSource = items;
-        Sessions.SelectedItem = selected != null && items.Contains(selected) ? selected : items.FirstOrDefault();
-        UpdateModeSelector();
-    }
-
-    private void Grid_Click(object sender, RoutedEventArgs e) { _viewMode = "grid"; RenderSessions(); }
-    private void Single_Click(object sender, RoutedEventArgs e) { _viewMode = "single"; RenderSessions(); }
-    private void List_Click(object sender, RoutedEventArgs e) { _viewMode = "list"; RenderSessions(); }
-    private void Sessions_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_loading) return;
-        UpdateModeSelector();
-        if (_viewMode == "single") RenderSessions();
-    }
-
-    private void UpdateModeSelector()
-    {
-        _changingPowerMode = true;
-        var session = Sessions.SelectedItem as GameSession;
-        NormalMode.IsEnabled = EcoMode.IsEnabled = StandbyMode.IsEnabled = session != null;
-        var active = session?.Mode ?? "normal";
-        foreach (var button in new[] { NormalMode, EcoMode, StandbyMode })
-        {
-            bool selected = (button.Tag as string) == active;
-            button.Background = new SolidColorBrush(selected ? Color.FromRgb(24, 172, 99) : Color.FromRgb(32, 54, 43));
-            button.BorderBrush = new SolidColorBrush(selected ? Color.FromRgb(65, 236, 139) : Color.FromRgb(53, 90, 67));
-            button.FontWeight = selected ? FontWeights.Bold : FontWeights.Normal;
-        }
-        ModeHint.Text = session?.Mode switch
-        {
-            "eco" => "Som desligado e alvo de memória reduzido quando suportado. Página ativa.",
-            "standby" => "Página descarregada. Só use se o jogo continuar farmando no servidor. Ao voltar, recarrega.",
-            _ => "Página ativa, sem restrições adicionais."
-        };
-        _changingPowerMode = false;
-    }
-
-    private async void PowerMode_Click(object sender, RoutedEventArgs e)
-    {
-        if (_loading || _changingPowerMode || Sessions.SelectedItem is not GameSession session || sender is not Button button) return;
-        var requested = button.Tag as string ?? "normal";
-        if (requested == session.Mode) return;
-        if (requested == "standby" && MessageBox.Show(
-            "Standby vai fechar a página deste jogo, mas manter o perfil e login armazenados. O farm que depende da página pode parar. Continuar?",
-            "Confirmar standby", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
-        { UpdateModeSelector(); return; }
-        try
-        {
-            if (requested == "standby")
-            {
-                Detach(session.Browser);
-                session.Browser.Dispose();
-                session.Browser = new WebView2();
-            }
-            else
-            {
-                var wasStandby = session.Mode == "standby";
-                session.Mode = requested;
-                if (wasStandby) await InitializeBrowser(session);
-                else if (session.Browser.CoreWebView2 != null) session.Browser.CoreWebView2.IsMuted = requested == "eco";
-            }
-            session.Mode = requested;
-            SaveConfig();
-            UpdateModeSelector();
-            RenderSessions();
-        }
-        catch (Exception ex) { MessageBox.Show("Erro ao mudar modo: " + ex.Message); UpdateModeSelector(); }
-    }
-
-    private async void ActivateAll_Click(object sender, RoutedEventArgs e)
-    {
-        foreach (var session in _sessions.ToList())
-        {
-            var wasStandby = session.Mode == "standby";
-            session.Mode = "normal";
-            if (wasStandby) await InitializeBrowser(session);
-            else if (session.Browser.CoreWebView2 != null) session.Browser.CoreWebView2.IsMuted = false;
-        }
-        SaveConfig(); UpdateModeSelector(); RenderSessions();
-    }
+    #region Tab & Grid Rendering
 
     private static void Detach(WebView2 browser)
     {
@@ -515,189 +301,466 @@ public partial class MainWindow : Window
         else if (browser.Parent is ContentControl control) control.Content = null;
     }
 
-    private void RenderSessions()
+    private void RenderAll()
     {
         if (_loading || _rendering) return;
         _rendering = true;
         try
         {
+            RenderTabs();
+            UpdateToolbarState();
+
             foreach (var session in _sessions) Detach(session.Browser);
-            BrowserHost.Children.Clear();
+            TabViewport.Children.Clear();
             Tiles.Children.Clear();
-            HiddenHost.Children.Clear();
-            var visible = VisibleSessions.ToList();
-            EmptyMessage.Visibility = visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            BrowserHost.Visibility = _viewMode == "single" ? Visibility.Visible : Visibility.Collapsed;
-            GridScroll.Visibility = _viewMode == "grid" ? Visibility.Visible : Visibility.Collapsed;
-            ListScroll.Visibility = _viewMode == "list" ? Visibility.Visible : Visibility.Collapsed;
-            ListRows.Children.Clear();
-            Tiles.Columns = _gridColumnsOverride > 0
-                ? _gridColumnsOverride
-                : visible.Count <= 1 ? 1 : visible.Count <= 4 ? 2 : visible.Count <= 9 ? 3 : 4;
-            foreach (var session in _sessions.Where(s => !visible.Contains(s)).Concat(visible))
+
+            bool empty = _sessions.Count == 0;
+            EmptyState.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            TabViewport.Visibility = !empty && _viewMode == "tabs" ? Visibility.Visible : Visibility.Collapsed;
+            GridScroll.Visibility = !empty && _viewMode == "grid" ? Visibility.Visible : Visibility.Collapsed;
+
+            if (empty) return;
+            _activeSession ??= _sessions[0];
+
+            if (_viewMode == "tabs")
             {
-                if (session.Mode == "standby")
+                foreach (var session in _sessions)
                 {
-                    if (!visible.Contains(session)) continue;
-                    if (_viewMode == "single" && Sessions.SelectedItem != session) continue;
-                    var placeholder = new Border { Background = new SolidColorBrush(Color.FromRgb(28, 46, 35)), Margin = new Thickness(5), Padding = new Thickness(20), Child = new TextBlock { Text = session.Display + "\n\nSTANDBY — página descarregada\nSelecione a conta e escolha Normal para reabrir.", Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center } };
-                    if (_viewMode == "grid") Tiles.Children.Add(placeholder); else if (_viewMode == "single") BrowserHost.Children.Add(placeholder);
-                    continue;
+                    if (session.Paused) continue;
+                    bool isActive = session == _activeSession;
+                    session.Browser.IsHitTestVisible = isActive;
+                    Panel.SetZIndex(session.Browser, isActive ? 10 : 0);
+                    TabViewport.Children.Add(session.Browser);
+                    ApplyMemoryTarget(session, _ecoBackground && !isActive);
                 }
-                if (!visible.Contains(session) || _viewMode == "list" || (_viewMode == "single" && Sessions.SelectedItem != session))
-                { HiddenHost.Children.Add(session.Browser); continue; }
-                if (_viewMode == "single") { BrowserHost.Children.Add(session.Browser); continue; }
-                var panel = new DockPanel { Margin = new Thickness(5), Background = new SolidColorBrush(Color.FromRgb(27,48,35)), Height = visible.Count <= 2 ? 480 : visible.Count <= 4 ? 360 : 290 };
-                var header = new Button { Content = session.Display + "   ⛶", Foreground = Brushes.White, Background = new SolidColorBrush(Color.FromRgb(27,48,35)), BorderThickness = new Thickness(0), HorizontalContentAlignment = HorizontalAlignment.Left, Padding = new Thickness(8,5,8,5) };
-                header.Click += (_, _) => { Sessions.SelectedItem = session; _viewMode = "single"; RenderSessions(); };
-                DockPanel.SetDock(header, Dock.Top);
-                panel.Children.Add(header);
-                panel.Children.Add(session.Browser);
-                Tiles.Children.Add(panel);
+
+                if (_activeSession.Paused)
+                {
+                    TabViewport.Children.Add(BuildPausedPlaceholder(_activeSession));
+                }
             }
-            foreach (var session in _sessions)
+            else
             {
-                if (session.Mode == "standby") continue;
-                ApplyMemoryTarget(session, session.Mode == "eco" || session.Browser.Parent == HiddenHost);
-            }
-            if (_viewMode == "list")
-            {
-                foreach (var session in visible) ListRows.Children.Add(BuildListRow(session));
+                Tiles.Columns = _sessions.Count <= 1 ? 1 : _sessions.Count <= 4 ? 2 : 3;
+                foreach (var session in _sessions)
+                {
+                    if (session.Paused)
+                    {
+                        Tiles.Children.Add(BuildPausedPlaceholder(session));
+                        continue;
+                    }
+
+                    var card = new DockPanel
+                    {
+                        Margin = new Thickness(4),
+                        Background = new SolidColorBrush(Color.FromRgb(19, 33, 25)),
+                        Height = _sessions.Count <= 2 ? 520 : _sessions.Count <= 4 ? 380 : 300
+                    };
+
+                    var header = new DockPanel { Background = new SolidColorBrush(Color.FromRgb(27, 48, 36)), LastChildFill = true };
+                    var openBtn = new Button { Content = "⛶ Abrir guia", Padding = new Thickness(8, 3, 8, 3), FontSize = 11, Margin = new Thickness(4, 3, 4, 3) };
+                    openBtn.Click += (_, _) => { _activeSession = session; _viewMode = "tabs"; RenderAll(); };
+                    DockPanel.SetDock(openBtn, Dock.Right);
+                    header.Children.Add(openBtn);
+                    header.Children.Add(new TextBlock
+                    {
+                        Text = $"{(session.Muted ? "🔇" : "🟢")} {session.Name}",
+                        Foreground = Brushes.White,
+                        FontWeight = FontWeights.SemiBold,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(10, 0, 0, 0)
+                    });
+
+                    DockPanel.SetDock(header, Dock.Top);
+                    card.Children.Add(header);
+
+                    session.Browser.IsHitTestVisible = true;
+                    Panel.SetZIndex(session.Browser, 10);
+                    card.Children.Add(session.Browser);
+                    Tiles.Children.Add(card);
+                    ApplyMemoryTarget(session, false);
+                }
             }
         }
         finally { _rendering = false; }
     }
 
-    private FrameworkElement BuildListRow(GameSession session)
+    private FrameworkElement BuildPausedPlaceholder(GameSession session)
     {
-        var grid = new Grid { Background = new SolidColorBrush(Color.FromRgb(27, 48, 35)), Margin = new Thickness(2, 3, 2, 3), MinHeight = 48 };
-        foreach (var width in new[] { new GridLength(2, GridUnitType.Star), new GridLength(110), new GridLength(110), new GridLength(155), new GridLength(100) })
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = width });
-        var name = new TextBlock { Text = session.Display, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 4, 0), TextTrimming = TextTrimming.CharacterEllipsis };
-        Grid.SetColumn(name, 0); grid.Children.Add(name);
-        var ram = new TextBlock { Text = BrowserRamLabel(session), Foreground = Brushes.LightGreen, VerticalAlignment = VerticalAlignment.Center };
-        Grid.SetColumn(ram, 1); grid.Children.Add(ram);
-        var cpu = new TextBlock { Text = BrowserCpuLabel(session), Foreground = Brushes.LightGray, VerticalAlignment = VerticalAlignment.Center };
-        Grid.SetColumn(cpu, 2); grid.Children.Add(cpu);
-        var mode = new ComboBox { Margin = new Thickness(0, 7, 8, 7), SelectedValuePath = "Tag",  };
-        foreach (var (label, tag) in new[] { ("Normal", "normal"), ("Econômico", "eco"), ("Standby", "standby") })
-            mode.Items.Add(new ComboBoxItem { Content = label, Tag = tag });
-        mode.SelectedValue = session.Mode;
-        mode.SelectionChanged += (_, _) =>
+        var box = new Border
         {
-            if (_rendering || mode.SelectedValue is not string next || next == session.Mode) return;
-            Sessions.SelectedItem = session;
-            var button = next switch { "eco" => EcoMode, "standby" => StandbyMode, _ => NormalMode };
-            PowerMode_Click(button, new RoutedEventArgs());
+            Background = new SolidColorBrush(Color.FromRgb(19, 33, 25)),
+            Margin = new Thickness(8),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(24)
         };
-        Grid.SetColumn(mode, 3); grid.Children.Add(mode);
-        var open = new Button { Content = "Abrir", Margin = new Thickness(4, 7, 8, 7), Padding = new Thickness(5) };
-        open.Click += (_, _) => { Sessions.SelectedItem = session; _viewMode = "single"; RenderSessions(); };
-        Grid.SetColumn(open, 4); grid.Children.Add(open);
-        return grid;
+        var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        stack.Children.Add(new TextBlock { Text = $"⏸ {session.Name} está pausada", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 8) });
+        stack.Children.Add(new TextBlock { Text = "A página foi descarregada para economizar 100% de RAM.", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 14) });
+        var resume = new Button { Content = "▶ Reabrir Conta", Background = new SolidColorBrush(Color.FromRgb(24, 172, 99)), BorderBrush = new SolidColorBrush(Color.FromRgb(62, 226, 124)), FontWeight = FontWeights.Bold, Padding = new Thickness(14, 8, 14, 8) };
+        resume.Click += async (_, _) =>
+        {
+            session.Paused = false;
+            _activeSession = session;
+            SaveConfig();
+            await InitializeBrowser(session);
+            RenderAll();
+        };
+        stack.Children.Add(resume);
+        box.Child = stack;
+        return box;
     }
 
-    private IEnumerable<int> OwnedPids(GameSession session) =>
-        _sessionPids.TryGetValue(session.Id, out var pids)
-            ? pids.Where(pid => _pidOwner.GetValueOrDefault(pid) == session.Id)
-            : Enumerable.Empty<int>();
-
-    private string BrowserCpuLabel(GameSession session)
+    private void RenderTabs()
     {
-        if (session.Mode == "standby") return "Suspensa";
-        if (!_sessionPids.ContainsKey(session.Id)) return "—";
-        return $"{OwnedPids(session).Sum(pid => _browserCpu.GetValueOrDefault(pid)):F1}%";
+        TabStrip.Children.Clear();
+        foreach (var session in _sessions)
+        {
+            bool active = session == _activeSession;
+            var tabBg = active ? Color.FromRgb(27, 52, 38) : Color.FromRgb(18, 32, 24);
+            var tabBorder = active ? Color.FromRgb(62, 226, 124) : Color.FromRgb(36, 62, 47);
+
+            var border = new Border
+            {
+                Background = new SolidColorBrush(tabBg),
+                BorderBrush = new SolidColorBrush(tabBorder),
+                BorderThickness = new Thickness(1, 1, 1, active ? 2 : 0),
+                CornerRadius = new CornerRadius(7, 7, 0, 0),
+                Margin = new Thickness(0, 0, 4, 0),
+                Padding = new Thickness(10, 6, 6, 6),
+                Cursor = Cursors.Hand
+            };
+
+            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            string icon = session.Paused ? "⏸" : session.Muted ? "🔇" : "🟢";
+            row.Children.Add(new TextBlock { Text = icon, FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
+
+            var title = new TextBlock
+            {
+                Text = session.Name,
+                Foreground = active ? Brushes.White : new SolidColorBrush(Color.FromRgb(185, 210, 194)),
+                FontWeight = active ? FontWeights.Bold : FontWeights.Normal,
+                VerticalAlignment = VerticalAlignment.Center,
+                MaxWidth = 140,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            row.Children.Add(title);
+
+            var closeBtn = new Button
+            {
+                Content = "×",
+                Padding = new Thickness(5, 0, 5, 1),
+                FontSize = 13,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)),
+                ToolTip = "Remover conta"
+            };
+            closeBtn.Click += async (s, e) =>
+            {
+                e.Handled = true;
+                await RemoveSession(session);
+            };
+            row.Children.Add(closeBtn);
+
+            border.Child = row;
+            border.MouseLeftButtonDown += (_, e) =>
+            {
+                if (e.ClickCount == 1)
+                {
+                    _activeSession = session;
+                    _viewMode = "tabs";
+                    RenderAll();
+                }
+            };
+
+            TabStrip.Children.Add(border);
+        }
     }
 
-    private void OpenTwitch_Click(object sender, RoutedEventArgs e) => OpenExternal("https://www.twitch.tv/minharte");
-    private void OpenYouTube_Click(object sender, RoutedEventArgs e) => OpenExternal("https://www.youtube.com/@minharte");
-    private void OpenX_Click(object sender, RoutedEventArgs e) => OpenExternal("https://x.com/MinhArteWeb3");
-    private void OpenDiscord_Click(object sender, RoutedEventArgs e) => OpenExternal("https://discord.com/invite/bigodao");
-    private static void OpenExternal(string url)
+    private void UpdateToolbarState()
     {
-        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-        catch (Exception ex) { MessageBox.Show("Não foi possível abrir o link: " + ex.Message); }
+        ViewTabsBtn.Background = new SolidColorBrush(_viewMode == "tabs" ? Color.FromRgb(24, 172, 99) : Color.FromRgb(27, 46, 36));
+        ViewGridBtn.Background = new SolidColorBrush(_viewMode == "grid" ? Color.FromRgb(24, 172, 99) : Color.FromRgb(27, 46, 36));
+
+        EcoBgBtn.Content = _ecoBackground ? "🌙 Economia 2º Plano: ON" : "🌙 Economia 2º Plano: OFF";
+        EcoBgBtn.Foreground = new SolidColorBrush(_ecoBackground ? Color.FromRgb(62, 226, 124) : Color.FromRgb(180, 200, 188));
+
+        bool hasActive = _activeSession != null;
+        MuteTabBtn.IsEnabled = RenameTabBtn.IsEnabled = PauseTabBtn.IsEnabled = hasActive;
+        if (_activeSession != null)
+        {
+            MuteTabBtn.Content = _activeSession.Muted ? "🔇 Sem som" : "🔊 Som";
+            PauseTabBtn.Content = _activeSession.Paused ? "▶ Reabrir" : "⏸ Pausar";
+        }
     }
 
-    private string BrowserRamLabel(GameSession session)
-    {
-        if (session.Mode == "standby") return "Suspensa";
-        if (!_sessionPids.ContainsKey(session.Id) || OwnedPids(session).Any(pid => !_processRam.ContainsKey(pid))) return "—";
-        return $"{OwnedPids(session).Sum(pid => _processRam.GetValueOrDefault(pid)) / 1048576.0:F0} MB";
-    }
+    #endregion
 
-    private void Rename_Click(object sender, RoutedEventArgs e)
+    #region Account Actions
+
+    private async void AddAccount_Click(object sender, RoutedEventArgs e)
     {
-        if (Sessions.SelectedItem is not GameSession session) return;
-        var newName = AccountName.Text.Trim();
-        if (newName.Length == 0) { MessageBox.Show("Digite o novo nome no campo ao lado do endereço."); return; }
-        session.Name = newName;
-        RefreshAccountList(session);
+        var dialog = new Window
+        {
+            Owner = this,
+            Title = "Nova Conta",
+            Width = 380,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = Background,
+            Foreground = Foreground
+        };
+
+        var panel = new StackPanel { Margin = new Thickness(18) };
+        panel.Children.Add(new TextBlock { Text = "Nome da guia (ex: Principal, Farm 1):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
+        var nameBox = new TextBox { Text = NextAccountName("Conta"), Height = 32, Margin = new Thickness(0, 0, 0, 10) };
+        panel.Children.Add(nameBox);
+
+        panel.Children.Add(new TextBlock { Text = "Site do jogo (HTTPS):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
+        var urlBox = new TextBox { Text = DefaultGameUrl, Height = 32, Margin = new Thickness(0, 0, 0, 14) };
+        panel.Children.Add(urlBox);
+
+        var ok = new Button { Content = "+ Abrir Guia", IsDefault = true, Background = new SolidColorBrush(Color.FromRgb(24, 172, 99)), BorderBrush = new SolidColorBrush(Color.FromRgb(62, 226, 124)), FontWeight = FontWeights.Bold, Padding = new Thickness(10, 8, 10, 8) };
+        ok.Click += (_, _) => dialog.DialogResult = true;
+        panel.Children.Add(ok);
+        var cancel = new Button { Content = "Cancelar", IsCancel = true, Margin = new Thickness(0, 6, 0, 0) };
+        panel.Children.Add(cancel);
+
+        dialog.Content = panel;
+        nameBox.Focus();
+        nameBox.SelectAll();
+
+        if (dialog.ShowDialog() != true) return;
+        var url = urlBox.Text.Trim();
+        if (!ValidUrl(url, out _)) { MessageBox.Show("Informe uma URL HTTPS válida."); return; }
+
+        var name = nameBox.Text.Trim();
+        if (name.Length == 0) name = NextAccountName("Conta");
+
+        var session = new GameSession(Guid.NewGuid().ToString("N"), name, url);
+        _sessions.Add(session);
+        _activeSession = session;
+        _viewMode = "tabs";
         SaveConfig();
-        RenderSessions();
+        RenderAll();
+        await InitializeBrowser(session);
+        RenderAll();
     }
 
-    private async void Remove_Click(object sender, RoutedEventArgs e)
+    private async void BatchAdd_Click(object sender, RoutedEventArgs e)
     {
-        if (Sessions.SelectedItem is not GameSession session || sender is not Button button) return;
-        var choice = MessageBox.Show($"Remover {session.Display}?\n\nSim: remover e excluir dados locais.\nNão: remover e manter dados locais.\nCancelar: manter a conta.", "Remover conta", MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.Cancel);
+        var dialog = new Window
+        {
+            Owner = this,
+            Title = "Criar várias contas",
+            Width = 380,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = Background,
+            Foreground = Foreground
+        };
+
+        var panel = new StackPanel { Margin = new Thickness(18) };
+        panel.Children.Add(new TextBlock { Text = "Site do jogo (HTTPS):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
+        var urlBox = new TextBox { Text = DefaultGameUrl, Height = 32, Margin = new Thickness(0, 0, 0, 10) };
+        panel.Children.Add(urlBox);
+
+        panel.Children.Add(new TextBlock { Text = "Prefixo do nome (ex: Farm):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
+        var prefixBox = new TextBox { Text = "Conta", Height = 32, Margin = new Thickness(0, 0, 0, 10) };
+        panel.Children.Add(prefixBox);
+
+        panel.Children.Add(new TextBlock { Text = "Quantidade (1 a 10):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
+        var qtyBox = new TextBox { Text = "3", Height = 32, Margin = new Thickness(0, 0, 0, 14) };
+        panel.Children.Add(qtyBox);
+
+        var ok = new Button { Content = "+ Criar Guias", IsDefault = true, Background = new SolidColorBrush(Color.FromRgb(24, 172, 99)), BorderBrush = new SolidColorBrush(Color.FromRgb(62, 226, 124)), FontWeight = FontWeights.Bold, Padding = new Thickness(10, 8, 10, 8) };
+        ok.Click += (_, _) => dialog.DialogResult = true;
+        panel.Children.Add(ok);
+        var cancel = new Button { Content = "Cancelar", IsCancel = true, Margin = new Thickness(0, 6, 0, 0) };
+        panel.Children.Add(cancel);
+        dialog.Content = panel;
+
+        if (dialog.ShowDialog() != true) return;
+        var url = urlBox.Text.Trim();
+        if (!ValidUrl(url, out _)) { MessageBox.Show("Informe uma URL HTTPS válida."); return; }
+        if (!int.TryParse(qtyBox.Text.Trim(), out int qty) || qty < 1 || qty > 10) { MessageBox.Show("Informe uma quantidade de 1 a 10."); return; }
+
+        var prefix = prefixBox.Text.Trim();
+        if (prefix.Length == 0) prefix = "Conta";
+
+        var created = new List<GameSession>();
+        for (int i = 0; i < qty; i++)
+        {
+            var session = new GameSession(Guid.NewGuid().ToString("N"), NextAccountName(prefix), url);
+            _sessions.Add(session);
+            created.Add(session);
+        }
+
+        _activeSession = created.FirstOrDefault();
+        SaveConfig();
+        RenderAll();
+        foreach (var s in created) await InitializeBrowser(s);
+        RenderAll();
+    }
+
+    private string NextAccountName(string prefix)
+    {
+        int n = 1;
+        while (_sessions.Any(s => string.Equals(s.Name, $"{prefix} {n}", StringComparison.OrdinalIgnoreCase))) n++;
+        return $"{prefix} {n}";
+    }
+
+    private void RenameAccount_Click(object sender, RoutedEventArgs e)
+    {
+        if (_activeSession == null) return;
+        var dialog = new Window
+        {
+            Owner = this,
+            Title = "Renomear Guia",
+            Width = 340,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = Background,
+            Foreground = Foreground
+        };
+        var panel = new StackPanel { Margin = new Thickness(18) };
+        var box = new TextBox { Text = _activeSession.Name, Height = 32, Margin = new Thickness(0, 0, 0, 12) };
+        panel.Children.Add(box);
+        var ok = new Button { Content = "Salvar", IsDefault = true, Background = new SolidColorBrush(Color.FromRgb(24, 172, 99)), BorderBrush = new SolidColorBrush(Color.FromRgb(62, 226, 124)), FontWeight = FontWeights.Bold };
+        ok.Click += (_, _) => dialog.DialogResult = true;
+        panel.Children.Add(ok);
+        dialog.Content = panel;
+        box.Focus();
+        box.SelectAll();
+
+        if (dialog.ShowDialog() != true) return;
+        var next = box.Text.Trim();
+        if (next.Length == 0) return;
+        _activeSession.Name = next;
+        SaveConfig();
+        RenderAll();
+    }
+
+    private async Task RemoveSession(GameSession session)
+    {
+        var choice = MessageBox.Show(
+            $"Remover a guia \"{session.Name}\"?\n\nSim: remover e apagar login/cookies salvos.\nNão: remover da lista mas manter login salvo.\nCancelar: não remover.",
+            "Remover Conta", MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.Cancel);
         if (choice == MessageBoxResult.Cancel) return;
+
         bool erase = choice == MessageBoxResult.Yes;
-        if (erase && MessageBox.Show("Excluir permanentemente cookies, cache e sessões deste perfil? Backups não serão apagados.", "Confirmar exclusão", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-        button.IsEnabled = false;
+        Detach(session.Browser);
+        _sessions.Remove(session);
+        session.Browser.Dispose();
+        if (_activeSession == session) _activeSession = _sessions.FirstOrDefault();
+        SaveConfig();
+        RenderAll();
+
+        if (!erase) return;
         try
         {
-            if (erase && (!Guid.TryParseExact(session.Id, "N", out _) || _sessions.Any(s => s != session && string.Equals(s.Id, session.Id, StringComparison.OrdinalIgnoreCase))))
-                throw new InvalidOperationException("Identificador de perfil inválido ou compartilhado.");
-            Detach(session.Browser);
-            _sessions.Remove(session);
-            session.Browser.Dispose();
-            SaveConfig();
-            GroupFilter_SelectionChanged(sender, new SelectionChangedEventArgs(System.Windows.Controls.Primitives.Selector.SelectionChangedEvent, new System.Collections.IList[0], new System.Collections.IList[0]));
-            if (!erase) return;
-            var root = Path.Combine(_dataRoot, "Profiles");
-            var folder = Path.Combine(root, session.Id);
-            for (int attempt = 0; attempt < 20; attempt++)
+            var folder = Path.Combine(_dataRoot, "Profiles", session.Id);
+            for (int attempt = 0; attempt < 10 && Directory.Exists(folder); attempt++)
             {
-                try
-                {
-                    if (!Directory.Exists(folder)) break;
-                    // Refuse junctions/symlinks rather than deleting through them.
-                    CheckPlainDirectory(_dataRoot);
-                    CheckPlainDirectory(root);
-                    CheckProfileTree(folder);
-                    Directory.Delete(folder, true);
-                    break;
-                }
-                catch (IOException) when (attempt < 19) { await System.Threading.Tasks.Task.Delay(500); }
-                catch (UnauthorizedAccessException) when (attempt < 19) { await System.Threading.Tasks.Task.Delay(500); }
+                try { Directory.Delete(folder, true); break; }
+                catch { await Task.Delay(300); }
             }
-            if (Directory.Exists(folder)) throw new IOException("O perfil ainda existe.");
-            MessageBox.Show("Dados locais do perfil excluídos.");
         }
-        catch (Exception ex) { MessageBox.Show("A operação não foi concluída integralmente. Dados podem permanecer no computador. " + ex.Message, "Aviso"); }
-        finally { button.IsEnabled = true; }
+        catch { /* Ignore cleanup failure */ }
     }
 
-    private static void CheckPlainDirectory(string path)
+    #endregion
+
+    #region Toolbar Controls & Shortcuts
+
+    private void ViewTabs_Click(object sender, RoutedEventArgs e) { _viewMode = "tabs"; RenderAll(); }
+    private void ViewGrid_Click(object sender, RoutedEventArgs e) { _viewMode = "grid"; RenderAll(); }
+
+    private void Reload_Click(object sender, RoutedEventArgs e)
     {
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-            throw new InvalidOperationException("Exclusão recusada: caminho redirecionado.");
+        if (_activeSession != null && !_activeSession.Paused) _activeSession.Browser.Reload();
     }
 
-    private static void CheckProfileTree(string path)
+    private void ToggleMuteTab_Click(object sender, RoutedEventArgs e)
     {
-        CheckPlainDirectory(path);
-        foreach (var entry in Directory.EnumerateFileSystemEntries(path))
+        if (_activeSession == null) return;
+        _activeSession.Muted = !_activeSession.Muted;
+        if (_activeSession.Browser.CoreWebView2 != null) _activeSession.Browser.CoreWebView2.IsMuted = _activeSession.Muted;
+        SaveConfig();
+        RenderTabs();
+        UpdateToolbarState();
+    }
+
+    private void MuteAll_Click(object sender, RoutedEventArgs e)
+    {
+        bool anyUnmuted = _sessions.Any(s => !s.Muted);
+        foreach (var s in _sessions)
         {
-            var attributes = File.GetAttributes(entry);
-            if ((attributes & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidOperationException("Exclusão recusada: caminho redirecionado.");
-            if ((attributes & FileAttributes.Directory) != 0) CheckProfileTree(entry);
+            s.Muted = anyUnmuted;
+            if (s.Browser.CoreWebView2 != null) s.Browser.CoreWebView2.IsMuted = anyUnmuted;
+        }
+        SaveConfig();
+        RenderTabs();
+        UpdateToolbarState();
+    }
+
+    private void ToggleEcoBackground_Click(object sender, RoutedEventArgs e)
+    {
+        _ecoBackground = !_ecoBackground;
+        SaveConfig();
+        RenderAll();
+    }
+
+    private async void TogglePauseTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (_activeSession == null) return;
+        if (_activeSession.Paused)
+        {
+            _activeSession.Paused = false;
+            SaveConfig();
+            await InitializeBrowser(_activeSession);
+            RenderAll();
+        }
+        else
+        {
+            Detach(_activeSession.Browser);
+            _activeSession.Browser.Dispose();
+            _activeSession.Browser = new WebView2();
+            _activeSession.Paused = true;
+            SaveConfig();
+            RenderAll();
         }
     }
 
-    private void Window_Closing(object? sender, CancelEventArgs e) { _monitor.Stop(); _huntTimer.Stop(); SaveConfig(); }
+    private void Zoom_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || ZoomSelector.SelectedItem is not ComboBoxItem item || item.Tag is not double zoom) return;
+        _zoomFactor = zoom;
+        foreach (var s in _sessions)
+        {
+            if (!s.Paused && s.Browser.CoreWebView2 != null) s.Browser.ZoomFactor = _zoomFactor;
+        }
+        SaveConfig();
+    }
+
+    private void OpenMeta_Click(object sender, RoutedEventArgs e)
+    {
+        if (_metaWindow != null && _metaWindow.IsLoaded)
+        {
+            if (_metaWindow.WindowState == WindowState.Minimized) _metaWindow.WindowState = WindowState.Normal;
+            _metaWindow.Activate();
+            return;
+        }
+        _metaWindow = new MetaWindow(_dataRoot) { Owner = this };
+        _metaWindow.Closed += (_, _) => _metaWindow = null;
+        _metaWindow.Show();
+    }
 
     private void Timer_Click(object sender, RoutedEventArgs e)
     {
@@ -705,46 +768,40 @@ public partial class MainWindow : Window
         {
             _huntTimer.Stop();
             _huntSecondsRemaining = 0;
-            TimerBtn.Content = "⏱ Timer 15m";
+            TimerBtn.Content = "⏱ 15m";
             TimerBtn.Foreground = new SolidColorBrush(Color.FromRgb(234, 248, 238));
             return;
         }
         _huntSecondsRemaining = 15 * 60;
         TimerBtn.Foreground = new SolidColorBrush(Color.FromRgb(62, 226, 124));
-        UpdateTimerLabel();
+        TimerBtn.Content = "⏱ 15:00";
         _huntTimer.Start();
     }
 
     private void HuntTimer_Tick(object? sender, EventArgs e)
     {
         if (_huntSecondsRemaining > 0) _huntSecondsRemaining--;
-        UpdateTimerLabel();
+        TimerBtn.Content = $"⏱ {TimeSpan.FromSeconds(_huntSecondsRemaining):mm\\:ss}";
         if (_huntSecondsRemaining > 0) return;
 
         _huntTimer.Stop();
-        TimerBtn.Content = "⏱ Timer 15m";
+        TimerBtn.Content = "⏱ 15m";
         TimerBtn.Foreground = new SolidColorBrush(Color.FromRgb(234, 248, 238));
         System.Media.SystemSounds.Exclamation.Play();
-        ShowNotice("⏱ Lembrete de 15 min: confira evolução, Poke Center e Poke Market!");
-        MessageBox.Show(this, "Lembrete de 15 minutos!\n\nHora de checar:\n• Evolução do time (ex: Abra / Wartortle)\n• HP / Poke Center\n• Missões diárias e Poke Market", "PokeToll — Lembrete", MessageBoxButton.OK, MessageBoxImage.Information);
-    }
-
-    private void UpdateTimerLabel()
-    {
-        var ts = TimeSpan.FromSeconds(_huntSecondsRemaining);
-        TimerBtn.Content = $"⏱ {ts:mm\\:ss} (Parar)";
+        ShowNotice("⏱ 15 min: hora de checar evolução, Poke Center e Poke Market!");
+        MessageBox.Show(this, "Lembrete de 15 minutos!\n\nConfira evolução do time, Poke Center e Poke Market.", "PokeToll — Lembrete", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private void Checklist_Click(object sender, RoutedEventArgs e)
     {
         var path = Path.Combine(_dataRoot, "checklist.json");
-        var defaultItems = new[]
+        var defaults = new[]
         {
-            "Checar evolução do Abra (Kadabra / Alakazam)",
+            "Checar evolução do Abra / time",
             "Fazer Missões Diárias de NPCs",
             "Desafiar Ginásios disponíveis",
             "Passar no Poke Center / verificar poções",
-            "Checar Poke Market (itens / Shinys / bons IVs)"
+            "Checar Poke Market"
         };
 
         List<ChecklistItem> items;
@@ -752,15 +809,15 @@ public partial class MainWindow : Window
         {
             items = File.Exists(path)
                 ? JsonSerializer.Deserialize<List<ChecklistItem>>(File.ReadAllText(path)) ?? new()
-                : defaultItems.Select(t => new ChecklistItem { Text = t }).ToList();
+                : defaults.Select(t => new ChecklistItem { Text = t }).ToList();
         }
-        catch { items = defaultItems.Select(t => new ChecklistItem { Text = t }).ToList(); }
+        catch { items = defaults.Select(t => new ChecklistItem { Text = t }).ToList(); }
 
         var dialog = new Window
         {
             Owner = this,
-            Title = "PokeToll — Checklist Diário & Metas",
-            Width = 420,
+            Title = "PokeToll — Checklist",
+            Width = 400,
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             ResizeMode = ResizeMode.NoResize,
@@ -769,7 +826,7 @@ public partial class MainWindow : Window
         };
 
         var root = new StackPanel { Margin = new Thickness(18) };
-        root.Children.Add(new TextBlock { Text = "CHECKLIST DE PROGRESSO", Foreground = new SolidColorBrush(Color.FromRgb(62, 226, 124)), FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 10) });
+        root.Children.Add(new TextBlock { Text = "CHECKLIST DIÁRIO", Foreground = new SolidColorBrush(Color.FromRgb(62, 226, 124)), FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 10) });
 
         var listPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
         void RenderChecks()
@@ -809,11 +866,11 @@ public partial class MainWindow : Window
         addRow.Children.Add(newBox);
         root.Children.Add(addRow);
 
-        var btnBar = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2 };
+        var btnBar = new UniformGrid { Columns = 2 };
         var resetBtn = new Button { Content = "Desmarcar tudo", Margin = new Thickness(0, 0, 4, 0) };
         resetBtn.Click += (_, _) => { foreach (var i in items) i.Done = false; RenderChecks(); };
-        var closeBtn = new Button { Content = "Salvar e Fechar", Background = new SolidColorBrush(Color.FromRgb(24, 172, 99)), BorderBrush = new SolidColorBrush(Color.FromRgb(65, 236, 139)), FontWeight = FontWeights.Bold, Margin = new Thickness(4, 0, 0, 0) };
-        closeBtn.Click += (_, _) => { dialog.DialogResult = true; };
+        var closeBtn = new Button { Content = "Salvar e Fechar", Background = new SolidColorBrush(Color.FromRgb(24, 172, 99)), BorderBrush = new SolidColorBrush(Color.FromRgb(62, 226, 124)), FontWeight = FontWeights.Bold, Margin = new Thickness(4, 0, 0, 0) };
+        closeBtn.Click += (_, _) => dialog.DialogResult = true;
         btnBar.Children.Add(resetBtn);
         btnBar.Children.Add(closeBtn);
         root.Children.Add(btnBar);
@@ -828,166 +885,19 @@ public partial class MainWindow : Window
         catch { /* Ignore */ }
     }
 
-    private sealed class ChecklistItem
-    {
-        public string Text { get; set; } = "";
-        public bool Done { get; set; }
-    }
-
-    private void InitToolbarSelectors()
-    {
-        GridColsSelector.Items.Add(new ComboBoxItem { Content = "Grade: Auto", Tag = 0 });
-        for (int c = 1; c <= 4; c++) GridColsSelector.Items.Add(new ComboBoxItem { Content = $"{c} coluna{(c > 1 ? "s" : "")}", Tag = c });
-        GridColsSelector.SelectedIndex = 0;
-
-        foreach (var (label, factor) in new[] { ("Zoom 70%", 0.70), ("Zoom 80%", 0.80), ("Zoom 90%", 0.90), ("Zoom 100%", 1.00), ("Zoom 110%", 1.10) })
-            ZoomSelector.Items.Add(new ComboBoxItem { Content = label, Tag = factor });
-        ZoomSelector.SelectedIndex = 3;
-    }
-
-    private void PresetPokeAfk_Click(object sender, RoutedEventArgs e)
-    {
-        Address.Text = "https://pokeafk.io";
-        AccountName.Focus();
-        AccountName.SelectAll();
-    }
-
-    private void AddInput_KeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter)
-        {
-            e.Handled = true;
-            Add_Click(sender, new RoutedEventArgs());
-        }
-    }
-
-    private async void BatchAdd_Click(object sender, RoutedEventArgs e)
-    {
-        var dialog = new Window
-        {
-            Owner = this,
-            Title = "Adicionar contas em lote",
-            Width = 380,
-            SizeToContent = SizeToContent.Height,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            ResizeMode = ResizeMode.NoResize,
-            Background = Background,
-            Foreground = Foreground
-        };
-        var panel = new StackPanel { Margin = new Thickness(18) };
-        panel.Children.Add(new TextBlock { Text = "URL do jogo (HTTPS):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
-        var urlBox = new TextBox { Text = ValidUrl(Address.Text.Trim(), out _) ? Address.Text.Trim() : "https://pokeafk.io", Height = 30, Margin = new Thickness(0, 0, 0, 10) };
-        panel.Children.Add(urlBox);
-
-        panel.Children.Add(new TextBlock { Text = "Prefixo do nome (ex: Conta):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
-        var prefixBox = new TextBox { Text = "Conta", Height = 30, Margin = new Thickness(0, 0, 0, 10) };
-        panel.Children.Add(prefixBox);
-
-        panel.Children.Add(new TextBlock { Text = "Quantidade de contas (1 a 10):", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
-        var qtyBox = new TextBox { Text = "3", Height = 30, Margin = new Thickness(0, 0, 0, 10) };
-        panel.Children.Add(qtyBox);
-
-        panel.Children.Add(new TextBlock { Text = "Grupo de destino:", Foreground = new SolidColorBrush(Color.FromRgb(167, 191, 174)), Margin = new Thickness(0, 0, 0, 4) });
-        var groupPicker = new ComboBox { Height = 30, Style = (Style)FindResource(typeof(ComboBox)), Margin = new Thickness(0, 0, 0, 14) };
-        groupPicker.Items.Add("Sem grupo");
-        foreach (var g in _groups) groupPicker.Items.Add(g);
-        groupPicker.SelectedItem = _groups.Contains(CurrentGroup) ? CurrentGroup : "Sem grupo";
-        panel.Children.Add(groupPicker);
-
-        var ok = new Button { Content = "+ Criar contas", IsDefault = true, Background = new SolidColorBrush(Color.FromRgb(24, 172, 99)), BorderBrush = new SolidColorBrush(Color.FromRgb(65, 236, 139)), FontWeight = FontWeights.Bold };
-        ok.Click += (_, _) => dialog.DialogResult = true;
-        panel.Children.Add(ok);
-        var cancel = new Button { Content = "Cancelar", IsCancel = true, Margin = new Thickness(0, 6, 0, 0) };
-        panel.Children.Add(cancel);
-        dialog.Content = panel;
-
-        if (dialog.ShowDialog() != true) return;
-        var url = urlBox.Text.Trim();
-        if (!ValidUrl(url, out var uri)) { MessageBox.Show("Informe uma URL HTTPS válida."); return; }
-        if (!int.TryParse(qtyBox.Text.Trim(), out int qty) || qty < 1 || qty > 10) { MessageBox.Show("Informe uma quantidade entre 1 e 10."); return; }
-
-        var prefix = prefixBox.Text.Trim();
-        if (prefix.Length == 0) prefix = "Conta";
-        var selectedGroup = groupPicker.SelectedItem as string ?? "Sem grupo";
-        var group = selectedGroup == "Sem grupo" ? "" : selectedGroup;
-
-        var added = new List<GameSession>();
-        int num = 1;
-        for (int i = 0; i < qty; i++)
-        {
-            while (_sessions.Any(s => string.Equals(s.Name, $"{prefix} {num}", StringComparison.OrdinalIgnoreCase))) num++;
-            var session = new GameSession(Guid.NewGuid().ToString("N"), group, $"{prefix} {num}", url);
-            _sessions.Add(session);
-            added.Add(session);
-            num++;
-        }
-
-        RefreshGroups(string.IsNullOrEmpty(group) ? "Sem grupo" : group);
-        RefreshAccountList(added.FirstOrDefault());
-        AccountName.Text = NextDefaultAccountName(group);
-        SaveConfig();
-        foreach (var s in added) await InitializeBrowser(s);
-        RenderSessions();
-    }
-
-    private void GridCols_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_loading || GridColsSelector.SelectedItem is not ComboBoxItem item || item.Tag is not int cols) return;
-        _gridColumnsOverride = cols;
-        if (_viewMode == "grid") RenderSessions();
-    }
-
-    private void Zoom_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_loading || ZoomSelector.SelectedItem is not ComboBoxItem item || item.Tag is not double zoom) return;
-        _zoomFactor = zoom;
-        foreach (var session in _sessions)
-        {
-            if (session.Mode != "standby" && session.Browser.CoreWebView2 != null)
-                session.Browser.ZoomFactor = _zoomFactor;
-        }
-    }
-
-    private void ReloadSelected_Click(object sender, RoutedEventArgs e)
-    {
-        if (Sessions.SelectedItem is not GameSession session || session.Mode == "standby") return;
-        session.Browser.Reload();
-    }
-
-    private void Sessions_MouseDoubleClick(object sender, MouseButtonEventArgs e)
-    {
-        if (Sessions.SelectedItem is not GameSession) return;
-        _viewMode = "single";
-        RenderSessions();
-    }
-
-    private void OpenMeta_Click(object sender, RoutedEventArgs e)
-    {
-        if (_metaWindow != null && _metaWindow.IsLoaded)
-        {
-            if (_metaWindow.WindowState == WindowState.Minimized) _metaWindow.WindowState = WindowState.Normal;
-            _metaWindow.Activate();
-            return;
-        }
-        _metaWindow = new MetaWindow(_dataRoot) { Owner = this };
-        _metaWindow.Closed += (_, _) => _metaWindow = null;
-        _metaWindow.Show();
-    }
-
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.F5)
         {
-            ReloadSelected_Click(sender, new RoutedEventArgs());
+            Reload_Click(sender, new RoutedEventArgs());
             e.Handled = true;
             return;
         }
         if ((Keyboard.Modifiers & ModifierKeys.Control) != ModifierKeys.Control) return;
 
-        if (e.Key == Key.M && Sessions.SelectedItem is GameSession current)
+        if (e.Key == Key.M)
         {
-            var targetBtn = current.Mode == "eco" ? NormalMode : EcoMode;
-            PowerMode_Click(targetBtn, new RoutedEventArgs());
+            ToggleMuteTab_Click(sender, new RoutedEventArgs());
             e.Handled = true;
             return;
         }
@@ -1005,37 +915,62 @@ public partial class MainWindow : Window
             Key.D9 or Key.NumPad9 => 8,
             _ => -1
         };
-        if (idx >= 0)
+        if (idx >= 0 && idx < _sessions.Count)
         {
-            var visible = VisibleSessions.ToList();
-            if (idx < visible.Count)
-            {
-                Sessions.SelectedItem = visible[idx];
-                _viewMode = "single";
-                RenderSessions();
-                e.Handled = true;
-            }
+            _activeSession = _sessions[idx];
+            _viewMode = "tabs";
+            RenderAll();
+            e.Handled = true;
         }
     }
+
+    private void ShowNotice(string message)
+    {
+        StatusNotice.Text = message;
+        _noticeTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        _noticeTimer.Stop();
+        _noticeTimer.Tick -= ClearNotice;
+        _noticeTimer.Tick += ClearNotice;
+        _noticeTimer.Start();
+    }
+
+    private void ClearNotice(object? sender, EventArgs e)
+    {
+        _noticeTimer?.Stop();
+        StatusNotice.Text = "Atalhos: Ctrl+1..9 trocar guia  •  F5 recarregar  •  Ctrl+M mutar";
+    }
+
+    private void Window_Closing(object? sender, CancelEventArgs e)
+    {
+        _monitor.Stop();
+        _huntTimer.Stop();
+        SaveConfig();
+    }
+
+    #endregion
+
+    #region Models
 
     private sealed class GameSession
     {
         public string Id { get; }
-        public string Group { get; set; }
         public string Name { get; set; }
         public string Url { get; set; }
         public WebView2 Browser { get; set; } = new();
         public CoreWebView2Environment? Environment { get; set; }
-        public string Mode { get; set; } = "normal";
+        public bool Muted { get; set; }
+        public bool Paused { get; set; }
         public bool? LastMemoryTarget { get; set; }
-        public string Display => $"{(string.IsNullOrEmpty(Group) ? "Sem grupo" : Group)} / {Name}";
-        public GameSession(string id, string group, string name, string url) { Id = id; Group = group; Name = name; Url = url; }
+        public GameSession(string id, string name, string url) { Id = id; Name = name; Url = url; }
     }
+
     private sealed class SavedConfig
     {
-        public List<string> Groups { get; set; } = new();
+        public double ZoomFactor { get; set; } = 1.0;
+        public bool EcoBackground { get; set; } = true;
         public List<SavedSession> Sessions { get; set; } = new();
     }
+
     private sealed class SavedSession
     {
         public string Id { get; set; } = "";
@@ -1044,4 +979,12 @@ public partial class MainWindow : Window
         public string Url { get; set; } = "";
         public string Mode { get; set; } = "normal";
     }
+
+    private sealed class ChecklistItem
+    {
+        public string Text { get; set; } = "";
+        public bool Done { get; set; }
+    }
+
+    #endregion
 }
